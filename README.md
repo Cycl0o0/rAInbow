@@ -41,6 +41,11 @@ if one is missing.
 
 ## Build & install
 
+Grab a prebuilt binary for your platform from the
+[**Releases**](https://github.com/Cycl0o0/rAInbow-Code/releases) page
+(macOS & Linux, arm64/amd64) — verify it against `SHA256SUMS.txt`, `chmod +x`, and drop it
+on your `PATH`. Or build from source:
+
 ```sh
 cd rAInbow-Code
 go build -o rainbow .
@@ -173,3 +178,12 @@ assets/      Claude skill, bridge subagents, AGENTS.md guidance (embedded in the
 Adding a new agent CLI is a label + a `BuildArgs` case + (if not plain-stdout) a small
 parser in `runner/`. Everything else — relay, roles, colors, transcript, MCP tools — is
 agent-agnostic.
+
+## License
+
+Copyright © 2026 Cycl0o0.
+
+Licensed under the **GNU Affero General Public License v3.0** (AGPL-3.0) — see
+[`LICENSE`](LICENSE). In short: you may use, modify, and redistribute this software, but
+derivative works — **including software you offer to others over a network** — must be
+released under the same license with source available.
