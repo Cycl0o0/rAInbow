@@ -63,7 +63,7 @@ func main() {
 	case "relay":
 		os.Exit(relayMain(os.Args[2:]))
 	case "version", "--version", "-v":
-		fmt.Println("rAInbow-Code (rainbow) 0.1.0")
+		fmt.Println("rAInbow-Code (rainbow) 0.1.1")
 		os.Exit(0)
 	case "help", "-h", "--help":
 		usage()
@@ -91,6 +91,7 @@ func relayMain(args []string) int {
 		goalFile   = ""
 		dryRun     = false
 		noColor    = false
+		force      = false
 		models     []string
 		passes     []string
 		goalParts  []string
@@ -163,6 +164,8 @@ func relayMain(args []string) int {
 			dryRun = true
 		case "--no-color":
 			noColor = true
+		case "--force", "-f":
+			force = true
 		default:
 			if isFlag(name) {
 				fmt.Fprintf(os.Stderr, "unknown flag: %s (try --help)\n", a)
@@ -208,6 +211,19 @@ func relayMain(args []string) int {
 	if fi, err := os.Stat(absDir); err != nil || !fi.IsDir() {
 		fmt.Fprintf(os.Stderr, "--dir does not exist or is not a directory: %s\n", absDir)
 		return 2
+	}
+
+	// guard: don't unleash full-autonomy agents in $HOME or / by accident
+	if !force && auto == "full" {
+		if risky, reason := runner.RiskyDir(absDir); risky {
+			fmt.Fprintf(os.Stderr, "refusing to run full-autonomy agents in %s (%s).\n", reason, absDir)
+			fmt.Fprintln(os.Stderr, "They can create, modify, or delete files anywhere here — and coding agents balloon on huge trees (node_modules, caches, your other projects). Do one of:")
+			fmt.Fprintln(os.Stderr, "  • point at a project:       rainbow -C ~/my-project  \"…\"")
+			fmt.Fprintln(os.Stderr, "  • use a fresh scratch dir:  mkdir ~/scratch && rainbow -C ~/scratch  \"…\"")
+			fmt.Fprintln(os.Stderr, "  • read-only mode:           add --safe")
+			fmt.Fprintln(os.Stderr, "  • override this guard:      add --force")
+			return 2
+		}
 	}
 
 	// roster
@@ -341,6 +357,7 @@ The reply is printed to stdout; the resumable session id (if any) is printed to 
 
 	dir, auto, session, model := ".", "full", "", ""
 	cont := false
+	force := false
 	timeoutSec := 600
 	var promptParts []string
 	getV := func(name string, i *int) string {
@@ -376,6 +393,8 @@ The reply is printed to stdout; the resumable session id (if any) is printed to 
 			session = val()
 		case "--continue":
 			cont = true
+		case "--force", "-f":
+			force = true
 		case "--model":
 			model = val()
 		case "--timeout":
@@ -401,6 +420,12 @@ The reply is printed to stdout; the resumable session id (if any) is printed to 
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bad --dir: %v\n", err)
 		return 2
+	}
+	if !force && auto == "full" {
+		if risky, reason := runner.RiskyDir(absDir); risky {
+			fmt.Fprintf(os.Stderr, "refusing to run %s with full autonomy in %s (%s).\nPass -C <project-dir>, or --safe for a read-only consult, or --force to override.\n", runner.KindLabel[kind], reason, absDir)
+			return 2
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -572,6 +597,7 @@ RELAY FLAGS:
       --pass K=TOKEN  extra CLI flag/token per kind, repeatable
       --transcript F  markdown transcript path
       --goal-file F   read the goal from a file
+  -f, --force       run even in $HOME / filesystem root (guarded by default)
       --dry-run       print the turn-1 command and exit
       --no-color      disable ANSI colors
 

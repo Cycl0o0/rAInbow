@@ -95,7 +95,7 @@ func handleRPC(ctx context.Context, req rpcRequest, send func(rpcResponse)) {
 			send(ok(req.ID, map[string]interface{}{
 				"protocolVersion": pv,
 				"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
-				"serverInfo":      map[string]interface{}{"name": "rainbow-code", "version": "0.1.0"},
+				"serverInfo":      map[string]interface{}{"name": "rainbow-code", "version": "0.1.1"},
 			}))
 		}
 	case "notifications/initialized", "notifications/cancelled", "initialized":
@@ -218,6 +218,11 @@ func dispatchTool(ctx context.Context, name string, rawArgs json.RawMessage) (st
 		if timeout <= 0 {
 			timeout = 600
 		}
+		if auto == "full" {
+			if risky, reason := runner.RiskyDir(cwd); risky {
+				return fmt.Sprintf("Refusing to run %s with full autonomy in %s (%s). Pass a specific `cwd` (a project directory), or set `auto`:\"safe\" for a read-only consult.", runner.KindLabel[kind], reason, cwd), true
+			}
+		}
 		text, session, err := askOnce(ctx, kind, a.Prompt, cwd, a.Session, a.Continue, auto, a.Model, timeout)
 		if err != nil {
 			return fmt.Sprintf("%s failed: %s", runner.KindLabel[kind], err.Error()), true
@@ -282,6 +287,11 @@ func runRelayTool(ctx context.Context, rawArgs json.RawMessage) (string, bool) {
 		return "error: " + err.Error(), true
 	}
 	cwd := absOr(a.Cwd)
+	if a.Auto == "full" {
+		if risky, reason := runner.RiskyDir(cwd); risky {
+			return fmt.Sprintf("Refusing to run a full-autonomy relay in %s (%s). Pass a specific `cwd` (a project directory), or set `auto`:\"safe\".", reason, cwd), true
+		}
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "# rainbow_relay transcript\n\n- goal: %s\n- team: %s\n- mode: %s | rounds %d | agree %d | auto %s\n- dir: %s\n\n", a.Goal, plain(agents), a.Mode, a.Rounds, a.Agree, a.Auto, cwd)

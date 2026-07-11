@@ -162,6 +162,11 @@ without asking** (`--dangerously-skip-permissions`, `--dangerously-bypass-approv
 `--always-approve`). It's what makes real collaboration work — **run it in a directory you
 can `git reset`**. `--auto safe` keeps edits auto-applied but sandboxes execution.
 
+By default `rainbow` **refuses to run full-autonomy agents directly in your home
+directory or `/`** — those are where scattered files and runaway context (agents ingesting
+`node_modules`, caches, and every other project) do the most damage. Point `-C` at a real
+project, use `--safe`, or pass `--force` to override.
+
 Delegated turns cost tokens on the *other* provider's account. On timeout/Ctrl-C, each
 agent's whole process group is killed, so dev servers / test runners it spawned don't leak.
 

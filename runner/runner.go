@@ -13,13 +13,35 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 // StopToken is the sentinel an agent emits when it believes the goal is complete.
 const StopToken = "<<RAINBOW_DONE>>"
+
+// SignalsDone reports whether a reply is a genuine sign-off, not just a mention of the
+// token. Agents constantly write the sentinel in prose to WITHHOLD it ("<<RAINBOW_DONE>>
+// is not emitted yet", "I don't accept the prior <<RAINBOW_DONE>>"), so a plain substring
+// match falsely converges. A real sign-off puts the token at the very end of the message,
+// with nothing but whitespace/punctuation after it. We check the text after the LAST
+// occurrence: if it contains any letter or digit, the token was used mid-sentence (a
+// mention), not as the closing signal.
+func SignalsDone(text string) bool {
+	i := strings.LastIndex(text, StopToken)
+	if i < 0 {
+		return false
+	}
+	for _, r := range text[i+len(StopToken):] {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
 
 // KindLabel maps an agent kind to its display name.
 var KindLabel = map[string]string{
@@ -44,6 +66,24 @@ var Order = []string{"claude", "codex", "agy", "grok"}
 func KnownKind(k string) bool {
 	_, ok := KindLabel[k]
 	return ok
+}
+
+// RiskyDir reports whether dir is a place you almost never want full-autonomy agents
+// scribbling in — your home directory or the filesystem root — with a human-readable
+// reason. Used to guard against accidentally running the whole team in $HOME.
+func RiskyDir(dir string) (bool, string) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = dir
+	}
+	clean := filepath.Clean(abs)
+	if clean == "/" {
+		return true, "the filesystem root"
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && clean == filepath.Clean(home) {
+		return true, "your home directory"
+	}
+	return false, ""
 }
 
 // Available reports whether the CLI for kind k is installed on PATH.
@@ -395,7 +435,7 @@ PROTOCOL:
 - %s
 - Reply with: (1) files you changed, (2) what you ran and its result, (3) exactly what the next engineer should do, (4) any disagreement — challenge weak or wrong work, do not just agree.
 - Be concise and technical. Do NOT restate this protocol.
-- End your message with the token %s ONLY when the GOAL is fully met and you have nothing left to push on. A premature %s wastes everyone's time.`,
+- SIGN-OFF: only when the GOAL is fully met and you have nothing left to push on, make the LAST line of your message exactly %s with nothing after it. To say you are NOT done, simply leave it out — NEVER write %s anywhere else in your message (not even to refuse or quote it), or you will falsely end the collaboration.`,
 		self, team, roleLine, goal, directive, StopToken, StopToken)
 }
 
@@ -512,7 +552,7 @@ func Relay(ctx context.Context, cfg RelayConfig) RelayResult {
 		emit(Event{Type: EvReply, Turn: t, Rounds: cfg.Rounds, AgentIdx: (t - 1) % n, AgentName: cur.Name, Reply: r})
 
 		lastText, lastName = r.Text, cur.Name
-		if strings.Contains(r.Text, StopToken) {
+		if SignalsDone(r.Text) {
 			consecutiveDone++
 		} else {
 			consecutiveDone = 0
