@@ -1,0 +1,8 @@
+# build output
+/rainbow
+
+# runtime transcripts
+rainbow-transcript-*.md
+
+# macOS
+.DS_Store
