@@ -1,9 +1,3 @@
-# build output
-/rainbow
-/dist/
-
-# runtime transcripts
-rainbow-transcript-*.md
-
-# macOS
+target/
+*.db
 .DS_Store

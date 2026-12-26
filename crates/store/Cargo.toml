@@ -1,0 +1,15 @@
+[package]
+name = "rainbow-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rainbow-types = { path = "../types" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }

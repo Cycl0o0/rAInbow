@@ -1,0 +1,15 @@
+[package]
+name = "rainbow-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rainbow-types = { path = "../types" }
+rainbow-store = { path = "../store" }
