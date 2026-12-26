@@ -46,7 +46,7 @@ prompt = "Review the fix and run the repository's tests."
 depends = ["fix"]
 ```
 
-Give it a project directory: `/` and your home directory are refused. `--safe` reduces the permissions requested from the agent CLI, but it is not a sandbox. `ask` and `relay` use `full` by default; teams use `safe` unless configured otherwise.
+Give it a project directory: `/` and your home directory are refused. `--safe` reduces the permissions requested from the agent CLI, but it is not a sandbox. `safe` mode is the default everywhere; `--auto full` (or `auto = "full"` in a team) lets the agent run commands without asking.
 
 ## Connect over MCP
 

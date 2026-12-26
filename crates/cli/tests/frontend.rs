@@ -230,3 +230,61 @@ fn mcp_can_cancel_a_running_ask_without_replying_to_it() {
         "received a response for the cancelled request"
     );
 }
+
+#[test]
+fn agents_are_launched_safe_unless_full_is_asked_for() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let bin = fixture.0.join("bin");
+    let project = fixture.0.join("project");
+    let agent = bin.join("claude");
+    fs::write(
+        &agent,
+        "#!/bin/sh\ncase \"$*\" in *--dangerously-skip-permissions*) r=full;; *acceptEdits*) r=safe;; *) r=none;; esac\nprintf '{\"result\":\"%s\",\"session_id\":\"s\"}' \"$r\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+    let project = project.to_str().unwrap();
+    let ask = |extra: &[&str]| {
+        let mut args = vec!["ask", "claude", "--json", "--dir", project];
+        args.extend(extra);
+        args.extend(["--", "goal"]);
+        let out = fixture.command().args(args).output().unwrap();
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        reply["data"]["text"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(ask(&[]), "safe");
+    assert_eq!(ask(&["--auto", "full"]), "full");
+
+    let relay = fixture.parse(
+        &["relay", "--dry-run", "--json", "--dir", project, "goal"],
+        true,
+    );
+    let args = relay["data"]["args"].to_string();
+    assert!(args.contains("acceptEdits") && !args.contains("--dangerously"));
+
+    let mut child = fixture
+        .command()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ask_claude","arguments":{"prompt":"goal","cwd":project}}});
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})).unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(input, "{call}").unwrap();
+    let mut lines = std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap()));
+    lines.next().unwrap().unwrap();
+    let reply: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap()["text"], "safe");
+}

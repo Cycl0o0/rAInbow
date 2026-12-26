@@ -688,8 +688,8 @@ Tools, a stable list (even if the binary is missing; the call then returns `agen
 
 | tool | arguments | returns |
 |---|---|---|
-| `ask_claude` `ask_codex` `ask_agy` `ask_grok` `ask_opencode` | `prompt` (required), `cwd`, `session`, `auto` (`full`\|`safe`, default `full`), `model`, `timeout`, `pass` (array of strings) | text, `session`, `stats`, `ok` |
-| `rainbow_relay` | `goal` (required), `agents` (default `["claude","codex"]`), `mode` (default `pair`), `rounds` (default 8), `agree` (default 2), `cwd`, `auto` (default `full`), `timeout` (default 900) | transcript whose first line is `rAInbow`, `run_id`, `converged` |
+| `ask_claude` `ask_codex` `ask_agy` `ask_grok` `ask_opencode` | `prompt` (required), `cwd`, `session`, `auto` (`full`\|`safe`, default `safe`), `model`, `timeout`, `pass` (array of strings) | text, `session`, `stats`, `ok` |
+| `rainbow_relay` | `goal` (required), `agents` (default `["claude","codex"]`), `mode` (default `pair`), `rounds` (default 8), `agree` (default 2), `cwd`, `auto` (default `safe`), `timeout` (default 900) | transcript whose first line is `rAInbow`, `run_id`, `converged` |
 | `list_ais` | none | `{kind, label, bin, on_path}[]` |
 | `team_run` | `path` **or** `toml`, not both | `run_id`, `status` = `running`. Returns immediately, the work runs in a thread |
 | `run_status` | `run_id` | run + tasks |
@@ -723,7 +723,7 @@ rainbow print-mcp [--json]
 
 `rainbow --version` and `rainbow version` write exactly `rAInbow 0.2.0` and a newline to stdout, nothing else. `rainbow version --json` writes `{"ok":true,"data":{"name":"rAInbow","version":"0.2.0"}}`. No suffix.
 
-CLI relay defaults: agents `claude,codex`, mode `pair`, rounds 12, agree 2, auto `full`, timeout 900, dir `.`. `--safe` = `--auto safe`. `--dry-run` prints the argv of turn 1 as JSON with `--json`, otherwise one argument per line, and does not run it.
+CLI relay defaults: agents `claude,codex`, mode `pair`, rounds 12, agree 2, auto `safe`, timeout 900, dir `.`. `--safe` = `--auto safe`. `--dry-run` prints the argv of turn 1 as JSON with `--json`, otherwise one argument per line, and does not run it.
 
 `--json`: envelope from section 2, exit code 0 if `ok`, 1 otherwise. Without `--json`: plain text on stdout, errors on stderr, no emoji, no color if `NO_COLOR` is set (carried over from Go; `NO_COLOR` is not an agent CLI variable). Do not print the value of `NO_COLOR`.
 

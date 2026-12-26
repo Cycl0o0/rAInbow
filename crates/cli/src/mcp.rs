@@ -422,7 +422,7 @@ fn tools() -> Vec<Value> {
         json!({"name":name,"description":description,"inputSchema":{
             "type":"object","properties":properties,"required":required,"additionalProperties":false}})
     }
-    let auto = json!({"type":"string","enum":["full","safe"],"default":"full"});
+    let auto = json!({"type":"string","enum":["full","safe"],"default":"safe"});
     let ask_args = json!({"prompt":{"type":"string"},"cwd":{"type":"string"},
         "session":{"type":"string"},"model":{"type":"string"},"auto":auto,
         "timeout":{"type":"integer","minimum":0,"default":ASK_TIMEOUT_SEC},

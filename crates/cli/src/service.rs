@@ -60,8 +60,8 @@ fn dir_string(dir: &Path) -> Result<String> {
 fn cwd() -> PathBuf {
     PathBuf::from(".")
 }
-fn full() -> Auto {
-    Auto::Full
+fn safe() -> Auto {
+    Auto::Safe
 }
 fn ask_timeout() -> u64 {
     ASK_TIMEOUT_SEC
@@ -77,7 +77,7 @@ pub struct Ask {
     #[serde(default = "cwd")]
     pub cwd: PathBuf,
     pub session: Option<String>,
-    #[serde(default = "full")]
+    #[serde(default = "safe")]
     pub auto: Auto,
     pub model: Option<String>,
     #[serde(default = "ask_timeout")]
@@ -94,7 +94,7 @@ impl Default for Ask {
             prompt: String::new(),
             cwd: cwd(),
             session: None,
-            auto: full(),
+            auto: safe(),
             model: None,
             timeout: ask_timeout(),
             pass: Vec::new(),
@@ -274,7 +274,7 @@ pub fn relay_options(rounds: u32) -> RelayIn {
         goal: String::new(),
         agents: vec![],
         mode: RelayMode::Pair,
-        auto: Auto::Full,
+        auto: safe(),
         dir: cwd(),
         rounds,
         agree: RELAY_AGREE_DEFAULT,
