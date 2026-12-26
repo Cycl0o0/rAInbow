@@ -1,7 +1,7 @@
 //! SQLite persistence for runs, tasks, events and session provenance.
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -49,6 +49,17 @@ fn validate_path(dir: &Path) -> Result<()> {
         return Err(ContractError::Io("Invalid state directory".into()));
     }
     Ok(())
+}
+
+// SQLite's NOFOLLOW refuses a symlink anywhere in the path, and macOS has them above its own
+// directories (/var). Resolve the ancestors, but never the state directory itself.
+fn resolve(dir: &Path) -> Result<PathBuf> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => fs::canonicalize(dir).map_err(io_error),
+        Ok(_) => Err(ContractError::Io("Invalid state directory".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ContractError::NotFound),
+        Err(e) => Err(io_error(e)),
+    }
 }
 
 // Reject a symlink atomically when opening files for permission changes.
@@ -118,13 +129,7 @@ impl Store {
             .create(dir)
             .map_err(io_error)?;
         validate_path(dir)?;
-        if !fs::symlink_metadata(dir)
-            .map_err(io_error)?
-            .file_type()
-            .is_dir()
-        {
-            return Err(io_error("directory"));
-        }
+        let dir = &resolve(dir)?;
         nofollow(OpenOptions::new().read(true))
             .open(dir)
             .map_err(io_error)?
@@ -167,7 +172,7 @@ impl Store {
     }
     pub fn open_readonly(dir: &Path) -> Result<Self> {
         validate_path(dir)?;
-        let path = dir.join(DB_FILENAME);
+        let path = resolve(dir)?.join(DB_FILENAME);
         regular_file(&path, false)?;
         let conn = Connection::open_with_flags(
             path,
@@ -621,6 +626,22 @@ mod tests {
         assert!(store.has_origin(Kind::Codex, "/work", "one").unwrap());
         assert!(store.has_origin(Kind::Codex, "/work", "two").unwrap());
         assert!(!store.has_origin(Kind::Codex, "/elsewhere", "one").unwrap());
+    }
+    #[test]
+    fn symlink_above_the_state_directory_only() {
+        let temp = Scratch::new();
+        let real = temp.0.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = temp.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let state = link.join("rainbow");
+        Store::open(&state)
+            .unwrap()
+            .insert_run(&run("one"))
+            .unwrap();
+        assert!(Store::open_readonly(&state).unwrap().get_run("one").is_ok());
+        assert!(Store::open(&link).is_err());
+        assert!(Store::open_readonly(&link).is_err());
     }
     #[test]
     fn reject_legacy_and_absent_readonly() {

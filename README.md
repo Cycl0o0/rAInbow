@@ -4,7 +4,7 @@ Local orchestrator for Claude Code, Codex, Agy (Antigravity), Grok and OpenCode.
 
 ## Build
 
-On macOS or Linux, with Rust 1.100.1 or newer:
+On macOS or Linux, with Rust 1.93 or newer:
 
 ```sh
 cargo check --workspace

@@ -2,7 +2,7 @@
 
 This file is normative. If it conflicts with ease of use, it wins. The argv are in `docs/CONTRACTS.md`. The API is in `docs/ARCHITECTURE.md`.
 
-Threat considered: a coding agent (or a page, an email, a media title) pushes rAInbow to run a CLI on `/` or on the home directory, to open the dashboard on a non-local interface, to log a secret, or to run an agent's output again as a command. rAInbow runs locally, for Deku, with no tunnel and no push.
+Threat considered: a coding agent (or a page, an email, a media title) pushes rAInbow to run a CLI on `/` or on the home directory, to open the dashboard on a non-local interface, to log a secret, or to run an agent's output again as a command. rAInbow runs locally, with no tunnel and no push.
 
 ## 1. Refused directories
 
@@ -71,7 +71,7 @@ Web token: 32 bytes read from `/dev/urandom` (no crate), encoded as hex (64 char
 
 How it is presented: query `token` or header `Authorization: Bearer`. Compared with `tokens_equal` (full XOR, no return at the first different byte). Wrong or missing: HTTP 401, empty body, no message that tells "missing" from "wrong".
 
-The token is not in SQLite, not in the events, not in doctor, not in the logs. `rainbow web` prints `127.0.0.1:<port>` to stdout and prints the token only if the file was just created, to stderr, on one line, so that Deku can open the page. Not in a world-readable file. Not in a URL copied to a logging tool.
+The token is not in SQLite, not in the events, not in doctor, not in the logs. `rainbow web` prints `127.0.0.1:<port>` to stdout and prints the token only if the file was just created, to stderr, on one line, so that you can open the page. Not in a world-readable file. Not in a URL copied to a logging tool.
 
 Doctor does not read `web.token`.
 
@@ -116,8 +116,6 @@ Upstream's `install.go` did those writes. The command no longer exists. `rainbow
 - No HTTP client in the binary (no `reqwest`, no asset download).
 - The dashboard loads nothing from outside itself.
 - No `git push`, no remote added by rAInbow. The worktree is local, `--detach`, with no merge.
-- The mission repository keeps `git remote -v` empty. The bare upstream has a disabled push URL (`disabled://no-push`) so that an accidental push fails.
-- Commits, when they happen: author and committer `Cycl0o0 <contact@cyclooo.fr>`, message without `Co-authored-by` and without a tool trailer. Outside the scope of this document, noted so that nobody "fixes" it.
 
 ## 10. Dashboard
 

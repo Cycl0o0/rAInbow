@@ -1,8 +1,8 @@
 # Invocation contracts — rAInbow
 
-Project name: **rAInbow** (instruction from Deku, 2026-12-26). The "Code" suffix is gone. The binary stays `rainbow` (criterion c1). This file fixes the argv, the parsers and the process rules. No flag missing from the lines below may be sent.
+Project name: **rAInbow**. The binary is called `rainbow`. This file fixes the argv, the parsers and the process rules. No flag missing from the lines below may be sent.
 
-Go source read in `upstream/` at commit `6166d65bd31623dfd02aa241f84c8ac489ce4a43` (`main`, author `Cycl0o0 <contact@cyclooo.fr>`, message "Fix false convergence + guard against running in $HOME"). Files: `runner/runner.go`, `runner/runner_test.go`, `main.go`, `mcp.go`, `install.go`, `assets/`. The mission sandbox forbids a directory named `.git`: the tree is extracted with `git archive`, the bare history sits next to it, push URL disabled. Docs checked on 2026-12-26.
+Go source read at commit `6166d65bd31623dfd02aa241f84c8ac489ce4a43`. Files: `runner/runner.go`, `runner/runner_test.go`, `main.go`, `mcp.go`, `install.go`, `assets/`. Docs checked on 2026-12-26.
 
 Legend:
 

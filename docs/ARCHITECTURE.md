@@ -1,8 +1,8 @@
 # Architecture — rAInbow
 
-Product name: **rAInbow** (exact case). Binary, binary package, state directory and temporary files: `rainbow`, lowercase. New code, the README, `--version`, the MCP server, the web title and the transcript header show this name, with no suffix. `upstream/` is not renamed. Fixed version: `0.2.0`. No emoji. Edition: `2024`. `rust-version`: `1.100.1` (checked here: `rustc 1.100.1 (20ddd0171 2026-11-25)`). License: AGPL-3.0-only, `LICENSE` file taken from upstream, not rewritten. No npm dependency. No CDN asset. No web framework.
+Product name: **rAInbow** (exact case). Binary, binary package, state directory and temporary files: `rainbow`, lowercase. New code, the README, `--version`, the MCP server, the web title and the transcript header show this name, with no suffix. Fixed version: `0.2.0`. No emoji. Edition: `2024`. `rust-version`: `1.93`. License: AGPL-3.0-only, `LICENSE` file taken from upstream, not rewritten. No npm dependency. No CDN asset. No web framework.
 
-The skeleton codes `crates/types` **exactly as on this page**. The other crates compile against this API without adding a type, a variant, a public field or a public function to it. Anything missing is handled in the consuming crate, or with a note on the board before touching `types`.
+The skeleton codes `crates/types` **exactly as on this page**. The other crates compile against this API without adding a type, a variant, a public field or a public function to it. Anything missing is handled in the consuming crate.
 
 ## 1. Workspace
 
@@ -25,12 +25,12 @@ members = ["crates/types", "crates/store", "crates/agents", "crates/orch", "crat
 edition = "2024"
 license = "AGPL-3.0-only"
 version = "0.2.0"
-rust-version = "1.100.1"
+rust-version = "1.93"
 authors = ["Cycl0o0 <contact@cyclooo.fr>"]
 publish = false
 ```
 
-Allowed dependencies, with the versions `cargo add` picked at the time of writing (do not make up a number):
+Allowed dependencies:
 
 - `types`: `serde` (`derive` feature), `serde_json`, `toml` (`parse` feature if the crate splits it out).
 - `store`: `rainbow-types`, `rusqlite` with the `bundled` feature only.
