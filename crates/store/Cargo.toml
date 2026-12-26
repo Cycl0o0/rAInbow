@@ -11,5 +11,6 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-rainbow-types = { path = "../types" }
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+rainbow-types.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Rust ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # 1.93 is the oldest Rust the workspace supports.
+        rust: ["1.93", stable]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust ${{ matrix.rust }}
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal --no-self-update
+          rustup default ${{ matrix.rust }}
+      - name: Test
+        run: cargo test --workspace --locked --offline
+
+  # The release binaries are built on every push, so a broken build is found before a release.
+  build:
+    name: Build
+    uses: ./.github/workflows/build.yml
+
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # A fixed version, so that a new compiler does not fail code nobody touched.
+      - name: Install Rust 1.93
+        run: |
+          rustup toolchain install 1.93 --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup default 1.93
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings

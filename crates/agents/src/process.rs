@@ -1,5 +1,5 @@
-use crate::io_error;
-use rainbow_types::{CancelFlag, ContractError};
+//! Starts a CLI in its own process group, captures its output and stops the whole
+//! group on timeout or cancellation.
 use std::ffi::c_int;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
@@ -9,8 +9,11 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rainbow_types::{CancelFlag, KILL_WAIT};
+
+use crate::io_error;
+
 const POLL: Duration = Duration::from_millis(10);
-const WAIT_DELAY: Duration = Duration::from_secs(5);
 
 unsafe extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
@@ -35,17 +38,11 @@ pub(crate) fn run(
     dir: &Path,
     timeout: Duration,
     cancel: &CancelFlag,
-) -> Result<Output, ContractError> {
-    let (mut stdout, child_stdout) = Capture::new().map_err(|e| io_error("open stdout", e))?;
-    let (mut stderr, child_stderr) = Capture::new().map_err(|e| io_error("open stderr", e))?;
-    if cancel.is_cancelled() {
-        return Ok(Output {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            status: None,
-            stop: Some(Stop::Cancelled),
-        });
-    }
+) -> rainbow_types::Result<Output> {
+    let (mut stdout, child_stdout) =
+        Capture::new().map_err(|e| io_error("Could not capture agent output", e))?;
+    let (mut stderr, child_stderr) =
+        Capture::new().map_err(|e| io_error("Could not capture agent output", e))?;
     let start = Instant::now();
     let mut child = Command::new(bin)
         .args(args)
@@ -55,7 +52,7 @@ pub(crate) fn run(
         .stderr(child_stderr)
         .process_group(0)
         .spawn()
-        .map_err(|e| io_error("start agent", e))?;
+        .map_err(|e| io_error("Could not start the agent", e))?;
 
     let (status, stop) = match monitor(&mut child, &mut stdout, &mut stderr, start, timeout, cancel)
     {
@@ -63,7 +60,7 @@ pub(crate) fn run(
         Ok(Err(stop)) => (terminate(child, &mut stdout, &mut stderr), Some(stop)),
         Err(err) => {
             terminate(child, &mut stdout, &mut stderr);
-            return Err(io_error("monitor agent", err));
+            return Err(io_error("Lost contact with the agent", err));
         }
     };
     Ok(Output {
@@ -91,8 +88,8 @@ fn monitor(
         }
         let out_progress = stdout.drain()?;
         let err_progress = stderr.drain()?;
-        // Do not reap the group leader while descendants still hold our output fds.
-        // Its PID stays reserved, so a later negative-PID kill still targets this group.
+        // The leader is reaped only once both streams are closed. Until then its PID
+        // stays reserved, so killing the group cannot hit an unrelated process.
         if stdout.eof
             && stderr.eof
             && let Some(status) = child.try_wait()?
@@ -108,15 +105,16 @@ fn monitor(
 fn terminate(mut child: Child, stdout: &mut Capture, stderr: &mut Capture) -> Option<ExitStatus> {
     const SIGKILL: c_int = 9;
     let group = -(child.id() as c_int);
-    // SAFETY: process_group(0) makes this still-unreaped child's PID its group ID.
-    // A negative ID less than -1 addresses that group, not this process's group.
+    // SAFETY: the child was started with `process_group(0)` and is not reaped yet, so
+    // its PID names its own group. A negative PID below -1 addresses that group.
     if group >= -1 || unsafe { kill(group, SIGKILL) } != 0 {
         let _ = child.kill();
     }
     let start = Instant::now();
     let mut status = None;
     loop {
-        // Collect any queued diagnostics, but never block on inherited descriptors.
+        // Keep reading what was already written, without waiting on descriptors that
+        // a surviving descendant may hold open.
         let out_progress = stdout.drain().unwrap_or(false);
         let err_progress = stderr.drain().unwrap_or(false);
         if status.is_none() {
@@ -128,11 +126,11 @@ fn terminate(mut child: Child, stdout: &mut Capture, stderr: &mut Capture) -> Op
         if status.is_some() && stdout.eof && stderr.eof {
             return status;
         }
-        let remaining = WAIT_DELAY.saturating_sub(start.elapsed());
+        let remaining = KILL_WAIT.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             if status.is_none() {
-                // SIGKILL can remain pending in uninterruptible I/O. Reap eventually
-                // without extending the synchronous wait beyond WAIT_DELAY.
+                // A process stuck in uninterruptible I/O dies later. Reap it then,
+                // without holding the caller any longer.
                 let _ = thread::Builder::new().spawn(move || child.wait());
             }
             return status;
@@ -151,8 +149,8 @@ struct Capture {
 
 impl Capture {
     fn new() -> io::Result<(Self, Stdio)> {
-        // Independent blocking child endpoints and nonblocking parent endpoints let
-        // one loop drain both streams without any reader threads stuck on inherited fds.
+        // The parent end is non-blocking, so one loop can read both streams and still
+        // notice a timeout while a descendant keeps the other end open.
         let (reader, writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
         Ok((
@@ -171,8 +169,8 @@ impl Capture {
         }
         let mut buf = [0; 8192];
         let before = self.data.len();
-        // Bound each pass so a continuously writing child cannot starve timeout,
-        // cancellation or the other stream.
+        // A bounded number of reads per pass: a child that never stops writing must
+        // not delay the timeout, cancellation or the other stream.
         for _ in 0..8 {
             match self.reader.read(&mut buf) {
                 Ok(0) => {

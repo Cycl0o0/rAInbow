@@ -36,7 +36,21 @@ if IFS= read -r unexpected; then exit 98; fi
 
 case "$RAINBOW_FAKE_CASE" in
     exit2) printf '\033[31mboom\033[0m\n' >&2; exit 2 ;;
-    empty-opencode) printf '%s\n' '{"type":"text","part":{"text":""}}'; exit ;;
+    empty-opencode)
+        printf 'warning: nothing to say\n' >&2
+        printf '%s\n' '{"type":"text","part":{"text":""}}'
+        exit
+        ;;
+    models)
+        case "${0##*/}" in
+            codex) printf '%s\n' '{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","visibility":"list"},{"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list"}]}' ;;
+            agy) printf '%s\n' 'gemini-4-neon-high  Gemini Neon (High)' 'claude-opus-5-5-high  Claude Opus 5.5 (High)' ;;
+            grok) printf '%s\n' 'Available models:' '  * grok-build (default)' '  * grok-4.7' ;;
+            opencode) printf '%s\n' 'anthropic/claude-sonnet-5-5' 'openai/gpt-6.2-sol' ;;
+            *) exit 97 ;;
+        esac
+        exit
+        ;;
     wait|orphan)
         /bin/sleep 20 &
         pid=$!
@@ -51,10 +65,10 @@ esac
 
 case "${0##*/}" in
     claude)
-        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"claude-ok","session_id":"ses_claude","total_cost_usd":0.01,"usage":{"input_tokens":3,"output_tokens":4}}'
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"claude-ok","session_id":"ses_claude","total_cost_usd":0.01,"usage":{"input_tokens":3,"output_tokens":4},"modelUsage":{"claude-opus-5-5":{"inputTokens":3,"outputTokens":4}}}'
         ;;
     codex)
-        # Stop scanning at -o so a literal prompt (even on resume) stays data.
+        # Look no further than -o, so a prompt that resembles a flag is left alone.
         while [ "$#" -gt 0 ] && [ "$1" != -o ]; do shift; done
         [ "$#" -ge 2 ]
         [ ! -e "$2" ]

@@ -1,131 +1,95 @@
-# Security — rAInbow
+# Security
 
-This file is normative. If it conflicts with ease of use, it wins. The argv are in `docs/CONTRACTS.md`. The API is in `docs/ARCHITECTURE.md`.
+These are the rules rAInbow is built to. Where one of them makes something less convenient, the rule stays.
 
-Threat considered: a coding agent (or a page, an email, a media title) pushes rAInbow to run a CLI on `/` or on the home directory, to open the dashboard on a non-local interface, to log a secret, or to run an agent's output again as a command. rAInbow runs locally, with no tunnel and no push.
+What they are for: rAInbow starts coding agents that can change files and run commands. A prompt, a web page an agent reads, or the output of another agent must not be able to turn that into an agent running in your home directory, a dashboard reachable from the network, a secret in a log, or text being run as a command.
 
-## 1. Refused directories
+## 1. Where agents may work
 
-`check_work_dir` refuses exactly two paths, before any spawn, in `full` as in `safe`, for the CLI, MCP, teams and worktrees:
+An agent is never started in `/` or in your home directory. The working directory is made absolute and resolved through symbolic links first, and both forms are compared, so a link to either is refused too. A directory inside the home directory is fine. If `HOME` is not set, only `/` is refused.
 
-- `/` (`Root`), absolute or canonical form.
-- `$HOME` (`Home`), absolute form and canonical form, if `HOME` is set, absolute and not empty.
+This holds for every way of starting an agent (`ask`, relays, teams, rooms, councils, the MCP tools, the dashboard) and in both permission modes. No option, file key or tool argument turns it off.
 
-A symlink to either of these paths is refused. A subdirectory of the home (`~/proj`) is allowed. `HOME` missing: only `/` is refused. The Go version refused only in full autonomy and had a bypass: this contract carries over neither.
+A conversation is resumed only if rAInbow started it in the same directory. Codex gives a resumed session the directories it could write to before; a session from elsewhere is refused (`unverified_session`) because it could bring more access than this run should have.
 
-There is no flag, TOML key or MCP parameter to override this. The web dashboard runs nothing.
+## 2. How processes are started
 
-`safe` narrows the child's flags. It does not move this barrier.
+Every process is started directly, with its arguments as a list. No shell is involved anywhere: nothing is joined into a command line, and no quotes, globs or variables are expanded. The prompt is one argument. Standard input of the process is closed.
 
-Codex: a resume reuses the recorded write roots, and no verified flag removes them (`https://learn.chatgpt.com/docs/non-interactive-mode`). `-C` equals the canonical directory. An external id is `unverified_session`, without a spawn, unless rAInbow wrote a `session_origins` row for that triplet. A relay resumes the id of its own slot, even without a store. `sessions` is only used by `ask --continue` and does not prove origin. The client's config is not read.
+rAInbow starts three kinds of process:
 
-## 2. No shell
+- one of the five CLIs, with the arguments listed in [CLIS.md](CLIS.md);
+- `git worktree add --detach`, for a team task that asks for a worktree of its own;
+- `/bin/ps -o ppid=` and `-o comm=`, to find out which client started the MCP server. The command line of other processes is never read: it may hold a key.
 
-Every spawn is `Command::new(binary).args(vec)`. Forbidden:
+Extra arguments for a CLI (`--pass`) are accepted only from a closed list. No accepted argument can change the directory, the session, the permissions, the sandbox or the configuration of the CLI.
 
-- `sh -c`, `bash -c`, `zsh -c`, `cmd /c`.
-- a single string that joins the arguments.
-- `std::process::Command` whose argument 0 is a shell.
-- expanding globs, quotes, or `$VAR` in `--pass`.
+## 3. How processes are stopped
 
-`--pass` and the TOML field `pass` add argv elements that are already split. The first `=` in `--pass KIND=TOKEN` separates the kind from the token. The token is not parsed again.
+A CLI runs in a process group of its own. When its time is up, or its run is cancelled, the whole group is killed with `SIGKILL` and rAInbow waits up to 5 seconds for it. A polite signal would leave behind the servers and test runners an agent started.
 
-Child stdin = `/dev/null`. An inherited stdin can block the child, or make it read a prompt that was never put in the argv. Codex treats `-` as "read the prompt from stdin" (developer-commands docs): it is not sent.
+A run is cancelled by:
 
-## 3. Process group
+- Ctrl-C, `SIGTERM` or `SIGHUP` to the `rainbow` process that runs it; a second signal makes it leave at once;
+- `rainbow run cancel`, the `run_cancel` tool or the Stop button of the dashboard, from any process: the request is stored, and the process that owns the run sees it within 200 ms;
+- the MCP client cancelling its call or closing the connection;
+- the dashboard being stopped, for runs started from its page.
 
-Before `exec`: `process_group(0)` (`setpgid`). On timeout or cancellation: `kill(-pid, SIGKILL)`, then wait at most 5 s. No `SIGTERM` instead. A `SIGTERM` leaves orphaned servers and runners; the criterion requires SIGKILL of the group.
+Replies already given are kept. Work an agent did on disk is left as it is: rAInbow merges nothing, cleans nothing and removes no worktree.
 
-Cancellation comes from three places, with the same effect:
+A run whose process died without closing it is marked as failed by the next `rainbow` command that looks at it, once it has shown no sign of life for 30 seconds.
 
-- in-process `CancelFlag`.
-- the `runs.cancel_requested` column, polled every 200 ms (another process: `rainbow run cancel`, `run_cancel` tool).
-- the turn's timeout.
+## 4. What is kept, and how
 
-Tasks still `pending` or `ready` become `skipped`. `running` tasks become `cancelled`. No git merge, no `git clean`, no `rm -rf` of the worktree.
+The state directory is `$XDG_STATE_HOME/rainbow`, or `~/.local/state/rainbow`. It has mode `0700`. The database, its two SQLite companion files and `web.token` have mode `0600`. The modes are checked and repaired each time the state is opened.
 
-## 4. Bind
+rAInbow corrects those modes by path and does not open the SQLite files itself. Closing any descriptor of a file drops the locks the process holds on it, and SQLite's locks are what tell two processes apart; a `rainbow` process that lost them could have its shared memory truncated under it by the next one.
 
-`check_bind` accepts only the string `127.0.0.1`. No exception.
+The database holds your prompts, the agents' replies, the room transcripts and the model settings. It is not encrypted. Anyone who can read your files can read it.
 
-Refused, with no hidden allowlist: `0.0.0.0`, `::`, `::1`, `localhost`, a host name, a LAN IP, a Tailscale IP. `rainbow web` has no `--bind` or `--host` flag. Only the port can be set (`--port`, default 7391, `0` for an ephemeral test port).
+## 5. Environment
 
-No tunnel (ngrok, cloudflared, bore, `opencode pair --remote`, or equivalent). No `opencode serve --hostname 0.0.0.0`. rAInbow does not run these commands. If an agent CLI does it on its own, that is outside our process; we pass it no flag that pushes it to do so.
+rAInbow reads five variables: `PATH` to find the CLIs, `HOME` and `XDG_STATE_HOME` to find its state and to know which directory to refuse, `NO_COLOR` and `TERM` to decide about colour.
 
-The web server is killed at the end of the proof. The harness leaves no process in the background.
+It writes no variable anywhere: not to the database, not to an event, not to `doctor`, not to the dashboard. The CLIs inherit the environment rAInbow was started with, which is how they find their own keys; rAInbow does not read, set or show those.
 
-## 5. Token and files
+## 6. What agents say is data
 
-State directory: `0700`.
+The output of a CLI is parsed, stored and shown. It is never passed to a shell, never written to a file and run, and never treated as an instruction to rAInbow. In the dashboard it is put on the page as text, never as markup. Standard error is used for the error message only, cut to 800 characters.
 
-| file | mode |
-|---|---|
-| `state.sqlite` | `0600` |
-| `state.sqlite-wal` | `0600` |
-| `state.sqlite-shm` | `0600` |
-| `web.token` | `0600` |
+Changes to files are made by the agent's CLI, under its own permission rules. rAInbow does not replay commands an agent quotes, and it makes no commits.
 
-After each open, `chmod` again: SQLite may recreate the WAL as `0644`.
+## 7. Client configuration
 
-Web token: 32 bytes read from `/dev/urandom` (no crate), encoded as hex (64 characters `[0-9a-f]`), written as `0600` to `web.token`. If it already exists and is 64 hex characters, it is kept. Otherwise it is replaced.
+rAInbow does not read or write the configuration of any client: nothing under `~/.claude*`, `~/.codex`, `~/.grok`, `~/.gemini` or `~/.config/opencode`, and no `.mcp.json`, `AGENTS.md` or `.agents/` in a project. `rainbow print-mcp` prints what to run or paste, and stops there.
 
-How it is presented: query `token` or header `Authorization: Bearer`. Compared with `tokens_equal` (full XOR, no return at the first different byte). Wrong or missing: HTTP 401, empty body, no message that tells "missing" from "wrong".
+## 8. Network and git
 
-The token is not in SQLite, not in the events, not in doctor, not in the logs. `rainbow web` prints `127.0.0.1:<port>` to stdout and prints the token only if the file was just created, to stderr, on one line, so that you can open the page. Not in a world-readable file. Not in a URL copied to a logging tool.
+The binary contains no HTTP client. It downloads nothing, reports nothing and checks for no updates. The only socket it opens is the dashboard's, on `127.0.0.1`.
 
-Doctor does not read `web.token`.
+It never pushes, adds a remote or merges. A worktree it creates is local and detached.
 
-## 6. Environment
+## 9. Dashboard
 
-No environment variable is logged. No name=value, no dump of `std::env::vars()`, no copy in an event's `payload_json`, in the transcript, in the dashboard or in doctor.
+- It listens on `127.0.0.1` only. There is no option for another address; only the port can be chosen. rAInbow starts no tunnel.
+- Every request needs the access token: 32 random bytes from `/dev/urandom`, kept in `web.token`. It is compared in constant time. `rainbow web --new-token` replaces it.
+- `rainbow web` prints the address with the token on standard output each time it starts, so that the page can be opened. Treat that line like a password: anyone who has it, and can reach the port from your machine, can do what the dashboard was started to allow.
+- The page takes the token out of the address bar as soon as it loads and keeps it for the tab only. There are no cookies. The token is accepted in the address for the page itself and for the event stream, which a browser cannot give a header; everything else takes it in the `Authorization` header only.
+- A request must name this server (`127.0.0.1:PORT` or `localhost:PORT`) in its `Host` header, and a call that carries an `Origin` header must come from this server too. That keeps a page on another site from using your browser to talk to the dashboard.
+- The page is one document. Its script and styles are part of it and are allowed by a one-time value in the content security policy; it loads nothing from anywhere else, cannot be framed, and is not cached.
+- It is read-only unless started with `--control`. Without it, the server refuses every call that changes something, whatever the page sends. With it, the page can speak in rooms, call councils, change members and models, and stop runs.
+- Agents in `full` mode can be started from the page only when the dashboard runs with `--allow-full` as well.
 
-Allowed reads, listed in `docs/ARCHITECTURE.md` section 11: `HOME`, `XDG_STATE_HOME`, `PATH`, presence of `NO_COLOR`. Nothing else.
+## 10. MCP server
 
-`XAI_API_KEY`, `GROK_HOME`, `CODEX_HOME`, `ANTHROPIC_API_KEY` are documented by their vendors. rAInbow does not read them, set them or display them. The child inherits them if they are already in the parent process. This is why logging the environment is forbidden: what is inherited contains secrets.
+The MCP server speaks on standard input and output only. An MCP client can do what the command line can, including running agents in `full` mode if it asks for that: it runs with your rights, and which tools it may call without asking is decided in the client. rAInbow's own limits (the working directory, the closed list of extra arguments, the session rule) apply to it as to everything else.
 
-`ps` for ppid detection asks only for `ppid` and `comm`. Not `args`: a parent's command line may contain a key.
-
-## 7. Agent output = data
-
-A CLI's stdout is parsed as text, stored, displayed. It is never:
-
-- passed to a shell;
-- written to a `+x` file and then run;
-- evaluated by JS `eval` in the dashboard (`textContent` only);
-- read as an instruction for rAInbow (no tool is called because the text says "run this");
-- pasted into an automatic `git` commit message. rAInbow does not commit.
-
-File changes are made by the agent CLI, in the cwd it was given, under its own permissions. rAInbow does not replay the commands quoted in the reply.
-
-stderr is an error message, truncated to 800 characters, ANSI removed. It is not executed.
-
-## 8. Client configs
-
-None of the following paths is opened for writing, or for reading in order to "install":
-
-- `~/.claude.json`, `~/.claude/**`
-- `~/.codex/**`
-- `~/.grok/**`, `~/.gemini/**`
-- `~/.config/opencode/**`
-- the project's `.mcp.json`, `AGENTS.md`, `.agents/**`
-
-Upstream's `install.go` did those writes. The command no longer exists. `rainbow print-mcp` writes to stdout and stops. A test can point to a temporary `HOME` and check that none of these files appears.
-
-## 9. Network and git
-
-- No HTTP client in the binary (no `reqwest`, no asset download).
-- The dashboard loads nothing from outside itself.
-- No `git push`, no remote added by rAInbow. The worktree is local, `--detach`, with no merge.
-
-## 10. Dashboard
-
-Read-only. No POST. No cancellation from the browser. No public route: the CSS and JS are in the already authenticated HTML, not files that can be loaded without a token. The `/api/*` calls send `Authorization: Bearer`. SSE puts the same token in the query, because `EventSource` does not set a header. 401, empty body, if the token is missing or different.
-
-An event whose `payload_json` is not a JSON object is displayed as plain text, not interpolated into HTML.
+Runs started through the server are stopped when the client goes away.
 
 ## 11. What is not a barrier
 
-- `safe` mode is not a sandbox. It sends the narrowest verified flags (`acceptEdits`, `--sandbox workspace-write`, no `--always-approve` / `--auto`). An agent can still write in the validated cwd. It cannot choose the home directory or `/`.
-- `--pass` cannot bring back a directory, session, format or permission flag. Closed list: `docs/CONTRACTS.md` section 8.
-- The content of the prompt is not filtered. A hostile prompt is the operator's data. What is prevented is that prompt becoming a shell or a public bind.
-- We do not promise to contain a CLI that opens a port itself once launched with `--dangerously-skip-permissions`. We add no flag that encourages it, and we kill its group on timeout and cancellation.
+- `safe` mode is not a sandbox. It starts each CLI with the narrowest documented setting that still lets it edit files. What that setting holds back is up to the CLI. For Grok and OpenCode there is no such flag, and `safe` means their own default.
+- In a council, members are told not to change files while they deliberate. That is a sentence in a prompt. Nothing enforces it.
+- A role or a brief shapes what an agent is asked. It restricts nothing.
+- Prompts are not filtered. What you, a file or another agent put into a prompt reaches the CLI as it is.
+- An agent started in `full` mode can do whatever its CLI lets it, including opening ports and reading files outside the directory. rAInbow adds no flag that invites it to, and kills its process group when the run ends by timeout or cancellation.
