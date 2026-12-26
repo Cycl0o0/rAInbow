@@ -1,0 +1,91 @@
+name: Release
+
+# Builds the binaries for a version tag and attaches them to its release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, for example v0.3.0
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  release:
+    name: Create the release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Create the release unless it exists
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            exit 0
+          fi
+          # The notes are this version's section of the changelog.
+          awk -v version="${TAG#v}" '$1 == "##" { wanted = ($2 == version); next } wanted' CHANGELOG.md > notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Linux binaries are linked statically, so they run on any distribution.
+          - name: linux-amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - name: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: darwin-amd64
+            os: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }} --no-self-update
+          rustup default stable
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build
+        run: cargo build --release --locked --offline --bin rainbow --target ${{ matrix.target }}
+      - name: Attach the binary
+        run: |
+          asset="rainbow-$TAG-${{ matrix.name }}"
+          cp "target/${{ matrix.target }}/release/rainbow" "$asset"
+          gh release upload "$TAG" "$asset" --clobber
+
+  checksums:
+    name: Attach the checksums
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checksum the binaries
+        run: |
+          gh release download "$TAG" --pattern "rainbow-$TAG-*" --dir dist
+          cd dist
+          sha256sum rainbow-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
