@@ -27,6 +27,11 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --offline
 
+  # The release binaries are built on every push, so a broken build is found before a release.
+  build:
+    name: Build
+    uses: ./.github/workflows/build.yml
+
   lint:
     name: Format and lint
     runs-on: ubuntu-latest

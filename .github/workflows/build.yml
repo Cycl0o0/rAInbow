@@ -1,0 +1,61 @@
+name: Build
+
+# Builds the binaries of a release. CI calls it so that they keep building, Release to publish them.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build, when it is not the one the run started from
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  binary:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Linux binaries are linked statically, so they run on any distribution.
+          - name: linux-amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - name: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          # Built on Apple silicon for Intel, so it is not started here.
+          - name: darwin-amd64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            cross: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }} --no-self-update
+          rustup default stable
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build
+        run: cargo build --release --locked --offline --bin rainbow --target ${{ matrix.target }}
+      - name: Start it
+        if: ${{ !matrix.cross }}
+        run: target/${{ matrix.target }}/release/rainbow version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rainbow-${{ matrix.name }}
+          path: target/${{ matrix.target }}/release/rainbow
+          if-no-files-found: error
+          retention-days: 7

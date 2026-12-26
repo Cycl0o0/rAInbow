@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes a version: creates the release, builds the binaries and attaches them with their
+# Publishes a version: builds the binaries, then creates the release with them and their
 # checksums. It starts when a tag vX.Y.Z is pushed, or by hand with the tag to release. A tag
 # that does not exist yet is created on the commit the run starts from.
 on:
@@ -13,93 +13,83 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
-  GH_TOKEN: ${{ github.token }}
-  GH_REPO: ${{ github.repository }}
 
 jobs:
-  release:
-    name: Create the release
+  check:
+    name: Check the version
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
-      - name: Create the release unless it exists
+      - name: Find the commit to release
+        id: commit
         run: |
           # An existing tag is released as it is.
           if git fetch --quiet --depth 1 origin "refs/tags/$TAG" 2> /dev/null; then
             git checkout --quiet FETCH_HEAD
           fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Check the tag against the version and the changelog
+        run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           if [ "v$version" != "$TAG" ]; then
             echo "::error::The tag is $TAG, but Cargo.toml is at version $version."
             exit 1
           fi
-          # The notes are this version's section of the changelog.
-          awk -v version="$version" '$1 == "##" { wanted = ($2 == version); next } wanted' CHANGELOG.md > notes.md
-          if ! grep -q '[^[:space:]]' notes.md; then
+          if ! awk -v version="$version" '$1 == "##" && $2 == version { found = 1 } END { exit !found }' CHANGELOG.md; then
             echo "::error::CHANGELOG.md has no section for $version."
             exit 1
           fi
-          if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --target "$(git rev-parse HEAD)" --title "$TAG" --notes-file notes.md
-          elif [ -z "$(gh release view "$TAG" --json body --jq .body)" ]; then
-            gh release edit "$TAG" --notes-file notes.md
-          fi
 
   build:
-    name: Build ${{ matrix.name }}
-    needs: release
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The Linux binaries are linked statically, so they run on any distribution.
-          - name: linux-amd64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - name: darwin-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - name: darwin-amd64
-            os: macos-latest
-            target: x86_64-apple-darwin
+    name: Build
+    needs: check
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.check.outputs.commit }}
+
+  publish:
+    name: Publish
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      COMMIT: ${{ needs.check.outputs.commit }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG }}
-      - name: Install Rust
+          ref: ${{ needs.check.outputs.commit }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rainbow-*
+          path: artifacts
+      - name: Name the binaries after the version and checksum them
         run: |
-          rustup toolchain install stable --profile minimal --target ${{ matrix.target }} --no-self-update
-          rustup default stable
-      - name: Install the musl C compiler
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-      - name: Build
-        run: cargo build --release --locked --offline --bin rainbow --target ${{ matrix.target }}
-      - name: Attach the binary
-        run: |
-          asset="rainbow-$TAG-${{ matrix.name }}"
-          cp "target/${{ matrix.target }}/release/rainbow" "$asset"
-          gh release upload "$TAG" "$asset" --clobber
-
-  checksums:
-    name: Attach the checksums
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checksum the binaries
-        run: |
-          gh release download "$TAG" --pattern "rainbow-$TAG-*" --dir dist
+          mkdir dist
+          for dir in artifacts/rainbow-*; do
+            cp "$dir/rainbow" "dist/rainbow-$TAG-${dir#artifacts/rainbow-}"
+          done
           cd dist
           sha256sum rainbow-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release upload "$TAG" SHA256SUMS.txt --clobber
+      - name: Publish the release
+        run: |
+          # The notes are this version's section of the changelog.
+          awk -v version="${TAG#v}" '$1 == "##" { wanted = ($2 == version); next } wanted' CHANGELOG.md > notes.md
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --target "$COMMIT" --title "$TAG" --notes-file notes.md dist/*
+            exit 0
+          fi
+          # A release made by hand keeps its notes, if it has any.
+          if [ -z "$(gh release view "$TAG" --json body --jq .body)" ]; then
+            gh release edit "$TAG" --notes-file notes.md
+          fi
+          gh release upload "$TAG" dist/* --clobber
