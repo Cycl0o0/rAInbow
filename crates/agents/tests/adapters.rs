@@ -1,13 +1,12 @@
-use rainbow_agents::{TurnIo, run_turn, which};
-use rainbow_types::{
-    AgentSlot, Auto, CancelFlag, ContractError, Kind, RiskyReason, build_args, new_id,
-};
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use rainbow_agents::{TurnIo, list_models, run_turn, which};
+use rainbow_types::{AgentSlot, Auto, CancelFlag, Error, Kind, RiskyReason, build_args, new_id};
 
 struct Fixture(PathBuf);
 
@@ -31,13 +30,7 @@ impl Fixture {
         let shadow = fixture.0.join("shadow/claude");
         fs::write(&shadow, "not executable").unwrap();
         fs::set_permissions(&shadow, fs::Permissions::from_mode(0o600)).unwrap();
-        for kind in [
-            Kind::Claude,
-            Kind::Codex,
-            Kind::Agy,
-            Kind::Grok,
-            Kind::Opencode,
-        ] {
+        for kind in Kind::ALL {
             let bin = fixture.0.join("bin").join(kind.bin());
             fs::write(&bin, include_str!("fake-agent.sh")).unwrap();
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
@@ -46,9 +39,9 @@ impl Fixture {
         fixture
     }
 
+    /// Run one scenario in a child test process, so each gets its own PATH and HOME
+    /// without changing the environment other tests run in.
     fn run(&self, case: &str) {
-        // Each scenario gets a fresh process environment; no mutation of Rust's
-        // process-global environment during parallel test execution.
         let result = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "isolated_scenario", "--nocapture"])
             .current_dir(&self.0)
@@ -104,8 +97,13 @@ fn invalid_arguments_and_unsafe_directories_never_spawn() {
 #[test]
 fn timeout_and_cancellation_kill_descendants() {
     Fixture::new().run("wait");
-    // Here the leader exits early, but its descendant retains the capture fds.
+    // The leader exits early here, while its descendant keeps the output open.
     Fixture::new().run("orphan");
+}
+
+#[test]
+fn models_are_listed_by_the_clis_that_can() {
+    Fixture::new().run("models");
 }
 
 #[test]
@@ -172,14 +170,18 @@ fn isolated_scenario() {
                     .unwrap();
                     let turn = run_turn(&slot, prompt, auto, &io).unwrap();
                     assert_eq!(turn.exit, Some(0), "{kind:?}: {turn:?}");
-                    assert!(!turn.outcome.is_error, "{turn:?}");
-                    assert_eq!(turn.outcome.text, text);
-                    assert_eq!(turn.outcome.session.as_deref(), Some(session));
+                    assert_eq!(turn.error, None, "{turn:?}");
+                    assert_eq!(turn.text, text);
+                    assert_eq!(turn.session.as_deref(), Some(session));
+                    assert_eq!(
+                        turn.model.as_deref(),
+                        (kind == Kind::Claude).then_some("claude-opus-5-5")
+                    );
                     assert!(!last.exists(), "Codex output left behind");
                     assert_args(&argv_log, &expected.args);
                     fs::remove_file(&argv_log).unwrap();
                     slot.has_run = true;
-                    slot.session = turn.outcome.session;
+                    slot.session = turn.session;
                 }
                 io.codex_last = None;
             }
@@ -188,33 +190,37 @@ fn isolated_scenario() {
             let slot = AgentSlot::new(Kind::Claude, "claude");
             let turn = run_turn(&slot, "test stderr", Auto::Safe, &io).unwrap();
             assert_eq!(turn.exit, Some(2));
-            assert!(turn.outcome.is_error);
-            assert_eq!(turn.outcome.error.as_deref(), Some("exit 2: boom"));
+            assert_eq!(turn.diagnostic, "boom");
+            assert_eq!(
+                turn.error,
+                Some(Error::AgentFailed {
+                    exit: Some(2),
+                    message: "boom".into()
+                })
+            );
         }
         "codex-exit2" | "codex-last-wins" => {
             let slot = AgentSlot::new(Kind::Codex, "codex");
             let turn = run_turn(&slot, "test last message", Auto::Safe, &io).unwrap();
             let exit2 = case == "codex-exit2";
             assert_eq!(turn.exit, Some(if exit2 { 2 } else { 0 }));
-            assert_eq!(turn.outcome.is_error, exit2);
-            if exit2 {
-                assert!(turn.outcome.error.as_deref().unwrap().starts_with("exit 2"));
-            }
             assert_eq!(
-                turn.outcome.text,
-                if exit2 { "codex-ok" } else { "file wins" }
+                turn.error,
+                exit2.then(|| Error::AgentFailed {
+                    exit: Some(2),
+                    message: String::new()
+                })
             );
+            assert_eq!(turn.text, if exit2 { "codex-ok" } else { "file wins" });
             assert!(fs::read_dir(root.join("tmp")).unwrap().next().is_none());
         }
         "empty-opencode" => {
             let slot = AgentSlot::new(Kind::Opencode, "opencode");
             let turn = run_turn(&slot, "empty reply", Auto::Safe, &io).unwrap();
             assert_eq!(turn.exit, Some(0));
-            assert!(turn.outcome.is_error);
-            assert_eq!(
-                turn.outcome.error,
-                Some(ContractError::EmptyReply.to_string())
-            );
+            // Noise on standard error does not turn an empty reply into another failure.
+            assert_eq!(turn.diagnostic, "warning: nothing to say");
+            assert_eq!(turn.error, Some(Error::EmptyReply));
         }
         "no-spawn" => {
             for (kind, extra) in [
@@ -225,9 +231,15 @@ fn isolated_scenario() {
                 slot.extra.push(extra.to_owned());
                 assert!(matches!(
                     run_turn(&slot, "prompt", Auto::Safe, &io),
-                    Err(ContractError::BadPass(_))
+                    Err(Error::BadPass(_))
                 ));
                 slot.extra.clear();
+                slot.model = Some("--yolo".into());
+                assert!(matches!(
+                    run_turn(&slot, "prompt", Auto::Safe, &io),
+                    Err(Error::BadModel(_))
+                ));
+                slot.model = None;
                 if kind == Kind::Codex {
                     slot.has_run = true;
                     slot.session = Some("thr_codex".into());
@@ -236,7 +248,7 @@ fn isolated_scenario() {
                     fs::write(&last, "untouched").unwrap();
                     assert!(matches!(
                         run_turn(&slot, "-not-a-flag", Auto::Safe, &io),
-                        Err(ContractError::BadPass(_))
+                        Err(Error::BadPass(_))
                     ));
                     assert_eq!(fs::read_to_string(last).unwrap(), "untouched");
                 }
@@ -252,7 +264,7 @@ fn isolated_scenario() {
                 ] {
                     io.dir = dir;
                     assert!(
-                        matches!(run_turn(&slot, "prompt", auto, &io), Err(ContractError::RiskyDir { reason, .. }) if reason == expected)
+                        matches!(run_turn(&slot, "prompt", auto, &io), Err(Error::RiskyDir { reason, .. }) if reason == expected)
                     );
                 }
             }
@@ -260,13 +272,12 @@ fn isolated_scenario() {
             fs::remove_file(root.join("bin/grok")).unwrap();
             assert!(matches!(
                 run_turn(&slot, "prompt", Auto::Safe, &io),
-                Err(ContractError::AgentMissing(_))
+                Err(Error::AgentMissing(_))
             ));
             io.cancel.cancel();
-            assert!(
-                run_turn(&slot, "prompt", Auto::Safe, &io)
-                    .unwrap()
-                    .cancelled
+            assert_eq!(
+                run_turn(&slot, "prompt", Auto::Safe, &io).unwrap().error,
+                Some(Error::Cancelled)
             );
             assert!(!argv_log.exists());
         }
@@ -293,10 +304,15 @@ fn isolated_scenario() {
             if let Some(sender) = sender {
                 sender.join().unwrap();
             }
-            assert_eq!(turn.cancelled, cancel);
-            assert_eq!(turn.timed_out, !cancel);
-            assert!(turn.outcome.is_error);
-            assert_eq!(turn.outcome.text, "grok-partial");
+            assert_eq!(
+                turn.error,
+                Some(if cancel {
+                    Error::Cancelled
+                } else {
+                    Error::Timeout
+                })
+            );
+            assert_eq!(turn.text, "grok-partial");
             assert!(
                 start.elapsed() < Duration::from_secs(8),
                 "termination stalled"
@@ -319,13 +335,53 @@ fn isolated_scenario() {
                 thread::sleep(Duration::from_millis(10));
             }
         }
+        "models" => {
+            let cancel = CancelFlag::new();
+            assert_eq!(list_models(Kind::Claude, &cwd, &cancel).unwrap(), None);
+            assert!(!argv_log.exists());
+            for (kind, args, first) in [
+                (
+                    Kind::Codex,
+                    vec!["debug", "models", "--bundled"],
+                    ("gpt-6.2-sol", Some("GPT-6.2 Sol")),
+                ),
+                (
+                    Kind::Agy,
+                    vec!["models"],
+                    ("gemini-4-neon-high", Some("Gemini Neon (High)")),
+                ),
+                (Kind::Grok, vec!["models"], ("grok-build", None)),
+                (
+                    Kind::Opencode,
+                    vec!["models"],
+                    ("anthropic/claude-sonnet-5-5", None),
+                ),
+            ] {
+                let listed = list_models(kind, &cwd, &cancel).unwrap().unwrap();
+                assert_eq!(
+                    listed.first().map(|(m, l)| (m.as_str(), l.as_deref())),
+                    Some(first),
+                    "{kind:?}"
+                );
+                assert_args(
+                    &argv_log,
+                    &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                );
+                fs::remove_file(&argv_log).unwrap();
+            }
+            fs::remove_file(root.join("bin/grok")).unwrap();
+            assert!(matches!(
+                list_models(Kind::Grok, &cwd, &cancel),
+                Err(Error::AgentMissing(_))
+            ));
+        }
         other => panic!("unknown scenario: {other}"),
     }
 }
 
+/// The fake agent logs its arguments as a JSON array. For the characters used in these
+/// tests, Rust's debug quoting and JSON agree.
 fn assert_args(path: &Path, expected: &[String]) {
-    // The fixture inputs use the quoting shared by Rust Debug and JSON: quotes,
-    // slash escaping, tabs and newlines. Compare the entire serialized argv.
     let json = expected
         .iter()
         .map(|s| format!("{s:?}"))

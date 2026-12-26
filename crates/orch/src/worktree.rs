@@ -1,3 +1,4 @@
+//! Git worktrees for team tasks that ask for a checkout of their own.
 use std::ffi::c_int;
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -7,27 +8,27 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rainbow_types::{
-    CANCEL_POLL, ContractError, KILL_WAIT, STATE_DIR_MODE, check_work_dir, state_dir,
-};
-
-use crate::state::Result;
 use rainbow_agents::TurnIo;
+use rainbow_types::{
+    CANCEL_POLL, Error, KILL_WAIT, Result, STATE_DIR_MODE, check_work_dir, state_dir,
+};
 
 unsafe extern "C" {
     fn kill(pid: c_int, signal: c_int) -> c_int;
 }
 
-pub(crate) fn valid_component(value: &str) -> bool {
+fn valid_component(value: &str) -> bool {
     !value.is_empty()
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Add a detached worktree of the repository in `io.dir` under the state directory,
+/// at `worktrees/RUN/TASK`, and return its path.
 pub(crate) fn create(io: &TurnIo, run_id: &str, task_id: &str) -> Result<PathBuf> {
     if io.cancel.is_cancelled() {
-        return Err(ContractError::Cancelled);
+        return Err(Error::Cancelled);
     }
     if !valid_component(run_id) || !valid_component(task_id) {
         return Err(io_error("Invalid worktree ID"));
@@ -37,8 +38,7 @@ pub(crate) fn create(io: &TurnIo, run_id: &str, task_id: &str) -> Result<PathBuf
     if !root.is_absolute() {
         return Err(io_error("No state directory for worktree"));
     }
-    // Store normally creates this first. Do not follow a symlink at the state root,
-    // inside worktrees, or at the run leaf when preparing the Git destination.
+    // None of the directories on the way to the worktree may be a symbolic link.
     ensure_dir(&root, true)?;
     let root = check_work_dir(&root)?;
     let trees = root.join("worktrees");
@@ -55,7 +55,7 @@ pub(crate) fn create(io: &TurnIo, run_id: &str, task_id: &str) -> Result<PathBuf
         ));
     }
     if io.cancel.is_cancelled() {
-        return Err(ContractError::Cancelled);
+        return Err(Error::Cancelled);
     }
     let mut child = Command::new("git")
         .args(["worktree", "add", "--detach"])
@@ -71,11 +71,11 @@ pub(crate) fn create(io: &TurnIo, run_id: &str, task_id: &str) -> Result<PathBuf
     let exit = loop {
         if io.cancel.is_cancelled() {
             kill_group(child);
-            return Err(ContractError::Cancelled);
+            return Err(Error::Cancelled);
         }
         if start.elapsed() >= io.timeout {
             kill_group(child);
-            return Err(ContractError::Timeout);
+            return Err(Error::Timeout);
         }
         match child.try_wait() {
             Ok(Some(exit)) => break exit,
@@ -87,7 +87,9 @@ pub(crate) fn create(io: &TurnIo, run_id: &str, task_id: &str) -> Result<PathBuf
         }
     };
     if !exit.success() {
-        return Err(io_error(format!("git worktree add failed ({exit})")));
+        return Err(io_error(format!(
+            "git worktree add failed ({exit}); is the directory a Git repository?"
+        )));
     }
     let canonical = check_work_dir(&dest)?;
     if canonical != dest {
@@ -120,13 +122,14 @@ fn ensure_dir(path: &Path, recursive: bool) -> Result<()> {
     }
 }
 
-fn io_error(message: impl Into<String>) -> ContractError {
-    ContractError::Io(message.into())
+fn io_error(message: impl Into<String>) -> Error {
+    Error::Io(message.into())
 }
 
 fn kill_group(mut child: Child) {
     let group = -(child.id() as c_int);
-    // The unreaped child was put in its own process group at spawn.
+    // SAFETY: the child leads its own process group and has not been reaped, so the
+    // negative PID addresses that group only.
     if group >= -1 || unsafe { kill(group, 9) } != 0 {
         let _ = child.kill();
     }

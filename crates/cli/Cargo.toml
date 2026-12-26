@@ -16,10 +16,10 @@ name = "rainbow"
 path = "src/main.rs"
 
 [dependencies]
-rainbow-types = { path = "../types" }
-rainbow-store = { path = "../store" }
-rainbow-agents = { path = "../agents" }
-rainbow-orch = { path = "../orch" }
-rainbow-web = { path = "../web" }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+rainbow-types.workspace = true
+rainbow-store.workspace = true
+rainbow-agents.workspace = true
+rainbow-orch.workspace = true
+rainbow-web.workspace = true
+serde.workspace = true
+serde_json.workspace = true

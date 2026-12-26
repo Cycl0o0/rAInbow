@@ -1,0 +1,104 @@
+rAInbow runs the coding agents installed on this machine: Claude Code, Codex,
+Antigravity, Grok and OpenCode. One at a time, in turns, as a team, in a room,
+or as a council that votes.
+
+  rainbow <command> [options]
+
+  KIND    claude, codex, agy, grok or opencode
+  AGENT   [NAME:]KIND[=MODEL]      codex   claude=opus   reviewer:claude=sonnet
+  --json  on any command prints machine-readable output
+
+One agent
+  rainbow ask KIND [options] [--] PROMPT
+      --model MODEL        model for this question ("default": the CLI's own)
+      --continue           go on with the last conversation in this directory
+      --session ID         go on with a conversation rAInbow started here
+      --dir DIR            work in DIR instead of the current directory
+      --auto safe|full     safe (default): edit files, ask before the rest
+                           full: never ask
+      --timeout SEC        stop the agent after SEC seconds (default 600)
+      --pass KIND=FLAG     pass an allowed extra flag to the CLI; repeatable
+      --file FILE          read the prompt from FILE ("-": standard input)
+
+Agents in turns
+  rainbow relay [options] [--] GOAL
+      --agents A,B[,C]     who takes part (default claude,codex)
+      --mode pair|force|review
+      --rounds N           turns in total (default 12)
+      --agree N            sign-offs in a row that end it (default 2)
+      --model KIND=MODEL   model for the agents of a kind that name none
+      --goal-file FILE     read the goal from FILE ("-": standard input)
+      --dry-run            print the first command instead of running it
+      --dir, --auto, --timeout, --pass as for ask
+
+A team file
+  rainbow team run FILE [--parallelism N] [--dir DIR]
+  rainbow team check FILE
+
+A room
+  rainbow room create NAME [AGENT...] [--topic TEXT] [--dir DIR]
+                                      [--auto safe|full] [--timeout SEC]
+  rainbow room list [--all]
+  rainbow room show ROOM [--last N]
+  rainbow room say ROOM [--to NAME,NAME] [--relay [--rounds N] [--agree N]]
+                        [--file FILE] [--] TEXT
+  rainbow room say ROOM --council [--rounds N] [--threshold SHARE]
+                        [--parallelism N] [--execute] [--] MOTION
+  rainbow room invite ROOM AGENT [--role ROLE] [--brief TEXT]
+  rainbow room dismiss ROOM NAME
+  rainbow room model ROOM NAME MODEL
+  rainbow room role ROOM NAME ROLE|none
+  rainbow room brief ROOM NAME [TEXT]
+  rainbow room topic ROOM [TEXT]
+  rainbow room close | reopen | delete ROOM
+  rainbow room export ROOM [--format md|json]
+
+A council
+  rainbow council run [options] [--] MOTION
+      --mode MODE          express, standard (default), advanced, expert, grand:
+                           3, 5, 7, 10 or 14 members; adaptive: the chair picks
+      --agents LIST        KIND[=MODEL] lends an agent to the line-up, which goes
+                           round them; ROLE:KIND[=MODEL] seats it in a role
+                           (default: every installed CLI)
+      --rounds N           voting rounds before the chair decides
+      --threshold SHARE    share of the members that must approve (default 0.66)
+      --parallelism N      members thinking at once (default 3)
+      --execute            have the decision carried out and reviewed
+      --name ROOM          name of the room the council sits in
+      --file FILE          a council file: members, roles and rules
+      --motion-file FILE   read the motion from FILE ("-": standard input)
+      --dir, --auto, --timeout as for ask
+  rainbow council check [options] [MOTION]   who would sit, without calling it
+  rainbow council roles                      the roles and the stock line-ups
+      The members state positions without reading each other, the chair
+      drafts a proposal, the others vote. A council is a room: read it with
+      room show, follow it with run logs, stop it with run cancel.
+
+Models
+  rainbow models [KIND]              models known for each CLI, and its default
+  rainbow models default KIND MODEL  model to run when a request names none
+  rainbow models discover [KIND]     ask the installed CLIs for their models
+  rainbow models add KIND MODEL [--label TEXT]
+  rainbow models remove KIND MODEL
+
+Runs
+  rainbow run list [--active] [--kind ask|relay|team|room|council]
+                   [--status STATUS]
+                   [--room ROOM] [--limit N]
+  rainbow run status RUN
+  rainbow run logs RUN [--after EVENT] [--follow]
+  rainbow run wait RUN [--timeout SEC]
+  rainbow run cancel RUN
+      RUN is a run ID or its first characters.
+
+Setup
+  rainbow list-ais                   installed CLIs and the model each one runs
+  rainbow doctor                     check this installation
+  rainbow print-mcp [--client KIND|all]
+                                     how to register rAInbow with an MCP client
+  rainbow mcp                        serve MCP on standard input and output
+  rainbow web [--port PORT] [--control] [--allow-full] [--new-token]
+                                     dashboard on 127.0.0.1; read-only unless
+                                     --control; --allow-full also lets it drive
+                                     rooms that run agents in full mode
+  rainbow version

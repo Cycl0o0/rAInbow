@@ -1,249 +1,238 @@
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use rainbow_agents::{TurnIo, run_turn};
+use rainbow_agents::TurnIo;
 use rainbow_store::Store;
 use rainbow_types::{
-    AgentSlot, Auto, CancelFlag, ContractError, Kind, NAME, RelayMode, RunKind, RunRecord,
-    RunStatus, check_work_dir, frame_relay, new_id, signals_done, validate_pass,
+    AgentSlot, AgentSpec, Argv, Auto, CancelFlag, Catalog, Error, Kind, NAME, RelayMode, RelayTurn,
+    Result, RunKind, build_args, check_work_dir, frame_relay, roster_names, signals_done,
+    validate_pass,
 };
+use serde::Serialize;
+use serde_json::json;
 
-use crate::state::{CancelWatch, Result, Run, now, object, path_string};
-use crate::{preset_grok, timeout_secs, turn_error};
+use crate::run::{Run, new_record, timeout_or_default};
+use crate::turn::{check_turn, new_slot, new_task, play, preset_grok};
 
 pub struct RelayIn {
     pub goal: String,
-    pub agents: Vec<AgentSlot>,
+    pub agents: Vec<AgentSpec>,
+    /// Extra arguments for every agent of a kind.
+    pub pass: HashMap<Kind, Vec<String>>,
     pub mode: RelayMode,
     pub auto: Auto,
     pub dir: PathBuf,
+    /// The most turns the agents may take between them.
     pub rounds: u32,
+    /// Consecutive sign-offs that end the relay.
     pub agree: u32,
     pub timeout_sec: u64,
     pub cancel: CancelFlag,
-    pub store: Option<Arc<Store>>,
-    pub run_id: Option<String>,
+    pub parent_client: Option<Kind>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize)]
+pub struct RelayReply {
+    pub turn: u32,
+    pub agent: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct RelayOut {
     pub run_id: String,
+    /// The agents signed off before the turns ran out.
     pub converged: bool,
-    pub interrupted: bool,
     pub limit_hit: bool,
     pub turns_run: u32,
+    pub turns: Vec<RelayReply>,
     pub transcript: String,
 }
 
-pub fn relay(mut input: RelayIn) -> Result<RelayOut> {
-    let dir = check_work_dir(&input.dir)?;
-    let dir_string = path_string(&dir)?;
-    if input.goal.trim().is_empty() {
-        return Err(ContractError::MissingGoal);
-    }
-    if input.agents.len() < 2 {
-        return Err(ContractError::NeedAgents);
-    }
-    if input
-        .agents
-        .iter()
-        .filter(|slot| slot.kind == Kind::Agy)
-        .count()
-        > 1
-    {
-        return Err(ContractError::TooManyAgy);
-    }
-    for slot in &mut input.agents {
-        validate_pass(slot.kind, &slot.extra)?;
-        if let Some(id) = &slot.session {
-            let Some(store) = &input.store else {
-                return Err(ContractError::UnverifiedSession);
-            };
-            if id.trim().is_empty() || !store.has_origin(slot.kind, &dir_string, id)? {
-                return Err(ContractError::UnverifiedSession);
-            }
-        }
-        preset_grok(slot)?;
-    }
-    let run_id = match input.run_id.take() {
-        Some(id) => id,
-        None => new_id()?,
-    };
-    let timestamp = now();
-    let store = input.store.clone();
-    let mut run = Run {
-        store: store.as_deref(),
-        record: RunRecord {
-            id: run_id.clone(),
-            kind: RunKind::Relay,
-            status: RunStatus::Running,
-            goal: input.goal.clone(),
-            dir: dir_string,
-            mode: Some(input.mode),
-            auto: input.auto,
-            created_at: timestamp.clone(),
-            updated_at: timestamp,
-            finished_at: None,
-            error: None,
-            parallelism: 1,
-            agree: input.agree.max(1),
-            rounds: input.rounds,
-            timeout_sec: timeout_secs(input.timeout_sec),
-            parent_client: None,
-            cancel_requested: false,
-        },
-    };
-    run.start()?;
-
-    let mut out = RelayOut {
-        run_id,
-        converged: false,
-        interrupted: false,
-        limit_hit: false,
-        turns_run: 0,
-        transcript: format!("{NAME}\n"),
-    };
-    let io = TurnIo {
-        dir,
-        timeout: Duration::from_secs(run.record.timeout_sec),
-        cancel: input.cancel.clone(),
-        codex_last: None,
-    };
-    let mut play = || -> Result<()> {
-        run.refresh_cancel(&input.cancel)?;
-        let mut watch = input
-            .store
-            .as_ref()
-            .map(|store| {
-                CancelWatch::start(store.clone(), out.run_id.clone(), input.cancel.clone())
-            })
-            .transpose()?;
-        let result = turns(&mut input, &io, &run, &mut out);
-        if let Some(watch) = &mut watch {
-            watch.stop()?;
-        }
-        run.refresh_cancel(&input.cancel)?;
-        result
-    };
-    let result = match play() {
-        Ok(()) if input.cancel.is_cancelled() => Err(ContractError::Cancelled),
-        result => result,
-    };
-    match result {
-        Err(ContractError::Cancelled) => {
-            out.interrupted = true;
-            out.converged = false;
-            run.finish(RunStatus::Cancelled, Some(&ContractError::Cancelled))?;
-            Ok(out)
-        }
-        Ok(()) => {
-            out.limit_hit = !out.converged;
-            run.finish(RunStatus::Succeeded, None)?;
-            Ok(out)
-        }
-        Err(error) => {
-            let status = if error == ContractError::Timeout {
-                RunStatus::TimedOut
-            } else {
-                RunStatus::Failed
-            };
-            run.finish(status, Some(&error))?;
-            Err(error)
-        }
-    }
+/// A relay that is checked and stored, ready to run.
+pub struct Relay {
+    run: Run,
+    slots: Vec<AgentSlot>,
+    io: TurnIo,
+    goal: String,
+    mode: RelayMode,
 }
 
-fn turns(input: &mut RelayIn, io: &TurnIo, run: &Run<'_>, out: &mut RelayOut) -> Result<()> {
-    let roster = input
-        .agents
+fn roster(catalog: &Catalog, input: &RelayIn) -> Result<(PathBuf, Vec<AgentSlot>)> {
+    let dir = check_work_dir(&input.dir)?;
+    if input.goal.trim().is_empty() {
+        return Err(Error::MissingGoal);
+    }
+    if input.agents.len() < 2 {
+        return Err(Error::NeedAgents);
+    }
+    // Antigravity continues "the latest conversation", which two of them would share.
+    if input.agents.iter().filter(|a| a.kind == Kind::Agy).count() > 1 {
+        return Err(Error::TooManyAgy);
+    }
+    for (kind, pass) in &input.pass {
+        validate_pass(*kind, pass)?;
+    }
+    let names = roster_names(&input.agents)?;
+    let mut slots = Vec::with_capacity(names.len());
+    for (spec, name) in input.agents.iter().zip(&names) {
+        let pass = input.pass.get(&spec.kind).map_or(&[][..], Vec::as_slice);
+        let mut slot = new_slot(catalog, spec.kind, name, spec.model.as_deref(), pass);
+        preset_grok(&mut slot)?;
+        slots.push(slot);
+    }
+    Ok((dir, slots))
+}
+
+fn opening(slots: &[AgentSlot], goal: &str, mode: RelayMode) -> String {
+    frame_relay(
+        &slots[0],
+        &RelayTurn {
+            goal,
+            team: &team(slots),
+            mode,
+            index: 0,
+            previous: None,
+        },
+    )
+}
+
+fn team(slots: &[AgentSlot]) -> String {
+    slots
         .iter()
         .map(|slot| slot.name.as_str())
         .collect::<Vec<_>>()
-        .join(", ");
-    let agent_count = input.agents.len();
-    let (mut previous_name, mut previous_text) = (String::new(), String::new());
-    let mut consecutive = 0;
-    for turn in 0..input.rounds {
-        if input.cancel.is_cancelled() {
-            return Err(ContractError::Cancelled);
-        }
-        let index = turn as usize % agent_count;
-        let slot = &mut input.agents[index];
-        let prompt = frame_relay(
-            slot,
-            &previous_name,
-            &previous_text,
-            &input.goal,
-            &roster,
-            input.mode,
-            index,
-            turn == 0,
-        );
-        let ordinal = (turn + 1).to_string();
-        run.event(
-            None,
-            "turn_start",
-            &object(&[("agent", &slot.name), ("turn", &ordinal)]),
-        )?;
-        out.turns_run += 1;
-        let result = run_turn(slot, &prompt, input.auto, io);
-        if let Ok(result) = &result {
-            run.record_origin(slot.kind, &io.dir, result)?;
-        }
-        let error = match &result {
-            Ok(result) => turn_error(result),
-            Err(error) => Some(error.clone()),
-        };
-        if let Some(error) = error {
-            let text = result
-                .as_ref()
-                .map(|r| r.outcome.text.as_str())
-                .unwrap_or_default();
-            run.event(
-                None,
-                "error",
-                &object(&[
-                    ("agent", &slot.name),
-                    ("turn", &ordinal),
-                    ("code", error.code()),
-                    ("message", &error.to_string()),
-                    ("text", text),
-                ]),
-            )?;
-            return Err(error);
-        }
-        let result = result?;
-        if let Some(session) = result.outcome.session.filter(|id| !id.trim().is_empty()) {
-            slot.session = Some(session);
-        }
-        slot.has_run = true;
-        previous_text = result.outcome.text;
-        previous_name.clone_from(&slot.name);
-        let _ = write!(
-            out.transcript,
-            "\n{ordinal}. {previous_name}\n{previous_text}\n"
-        );
-        run.event(
-            None,
-            "reply",
-            &object(&[
-                ("agent", &slot.name),
-                ("turn", &ordinal),
-                ("text", &previous_text),
-                ("stats", &result.outcome.stats),
-            ]),
-        )?;
-        consecutive = if signals_done(&previous_text) {
-            consecutive + 1
-        } else {
-            0
-        };
-        if consecutive >= run.record.agree {
-            out.converged = true;
-            break;
-        }
+        .join(", ")
+}
+
+/// The command a relay would start with, without storing or running anything.
+pub fn relay_preview(catalog: &Catalog, input: &RelayIn) -> Result<Argv> {
+    let (dir, slots) = roster(catalog, input)?;
+    let last = std::env::temp_dir().join("rainbow-last-preview.txt");
+    build_args(
+        &slots[0],
+        &opening(&slots, &input.goal, input.mode),
+        input.auto,
+        &dir,
+        Some(&last),
+        timeout_or_default(input.timeout_sec),
+    )
+}
+
+pub fn relay_prepare(store: &Arc<Store>, input: RelayIn) -> Result<Relay> {
+    let (dir, slots) = roster(&store.catalog()?, &input)?;
+    let mut record = new_record(
+        RunKind::Relay,
+        &input.goal,
+        &dir,
+        input.auto,
+        input.timeout_sec,
+        input.parent_client,
+    )?;
+    record.mode = Some(input.mode);
+    record.rounds = input.rounds.max(1);
+    record.agree = input.agree.max(1);
+    let io = TurnIo {
+        dir,
+        timeout: std::time::Duration::from_secs(record.timeout_sec),
+        cancel: input.cancel.clone(),
+        codex_last: None,
+    };
+    let first = opening(&slots, &input.goal, input.mode);
+    for slot in &slots {
+        check_turn(slot, &first, input.auto, &io)?;
     }
-    Ok(())
+    Ok(Relay {
+        run: Run::start(store, record, input.cancel)?,
+        slots,
+        io,
+        goal: input.goal,
+        mode: input.mode,
+    })
+}
+
+/// Let the agents take turns on a goal until enough of them sign off in a row.
+pub fn relay(store: &Arc<Store>, input: RelayIn) -> Result<RelayOut> {
+    relay_prepare(store, input)?.execute()
+}
+
+impl Relay {
+    pub fn id(&self) -> &str {
+        self.run.id()
+    }
+
+    pub fn execute(mut self) -> Result<RelayOut> {
+        let mut out = RelayOut {
+            run_id: self.run.id().to_owned(),
+            converged: false,
+            limit_hit: false,
+            turns_run: 0,
+            turns: Vec::new(),
+            transcript: format!("{NAME}\n"),
+        };
+        let result = self.turns(&mut out);
+        self.run.finish(result.as_ref().err())?;
+        result?;
+        out.limit_hit = !out.converged;
+        Ok(out)
+    }
+
+    fn turns(&mut self, out: &mut RelayOut) -> Result<()> {
+        let team = team(&self.slots);
+        let mut previous: Option<(String, String)> = None;
+        let mut signed_off = 0;
+        for turn in 1..=self.run.record.rounds {
+            if self.run.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let index = (turn as usize - 1) % self.slots.len();
+            let slot = &self.slots[index];
+            let prompt = frame_relay(
+                slot,
+                &RelayTurn {
+                    goal: &self.goal,
+                    team: &team,
+                    mode: self.mode,
+                    index,
+                    previous: previous
+                        .as_ref()
+                        .map(|(who, text)| (who.as_str(), text.as_str())),
+                },
+            );
+            let mut task = new_task(self.run.id(), &format!("turn-{turn}"), slot, "");
+            out.turns_run = turn;
+            let played = play(
+                &self.run,
+                &mut task,
+                slot,
+                &prompt,
+                &self.io,
+                &json!({"turn": turn}),
+            )?;
+            let slot = &mut self.slots[index];
+            if played.session.is_some() {
+                slot.session = played.session;
+            }
+            slot.has_run = true;
+            let _ = write!(out.transcript, "\n{turn}. {}\n{}\n", slot.name, played.text);
+            signed_off = if signals_done(&played.text) {
+                signed_off + 1
+            } else {
+                0
+            };
+            out.turns.push(RelayReply {
+                turn,
+                agent: slot.name.clone(),
+                text: played.text.clone(),
+            });
+            previous = Some((slot.name.clone(), played.text));
+            if signed_off >= self.run.record.agree {
+                out.converged = true;
+                break;
+            }
+        }
+        Ok(())
+    }
 }

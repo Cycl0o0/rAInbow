@@ -4,252 +4,292 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use rainbow_agents::{TurnIo, TurnResult, run_turn};
+use rainbow_agents::{TurnIo, which};
 use rainbow_store::Store;
 use rainbow_types::{
-    AgentSlot, Auto, CANCEL_POLL, CancelFlag, ContractError, Kind, RunKind, RunRecord, RunStatus,
-    TaskRecord, TaskStatus, TeamFile, check_work_dir, clamp_parallelism, frame_ask, validate_team,
+    AgentSlot, Auto, CANCEL_POLL, CancelFlag, Catalog, DEFAULT_PARALLELISM, Error, Kind, Result,
+    RunKind, TaskRecord, TaskStatus, TeamFile, check_work_dir, clamp_parallelism, frame_ask,
+    frame_handoff,
 };
+use serde::Serialize;
+use serde_json::json;
 
-use crate::state::{CancelWatch, Result, Run, now, object, path_string};
-use crate::{preset_grok, timeout_secs, turn_error, worktree};
+use crate::run::{Run, new_record, path_string, timeout_or_default};
+use crate::turn::{Played, check_turn, new_slot, new_task, play, preset_grok};
+use crate::worktree;
 
 pub struct TeamIn {
     pub file: TeamFile,
+    /// Where the agents work when the file names no directory.
     pub dir: PathBuf,
+    /// Overrides the file's parallelism.
+    pub parallelism: Option<u8>,
     pub cancel: CancelFlag,
-    pub store: Arc<Store>,
-    pub run_id: String,
-    pub parallelism: u8,
+    pub parent_client: Option<Kind>,
 }
 
-pub fn team_start(input: TeamIn) -> Result<()> {
-    let dir = check_work_dir(&input.dir)?;
-    validate_team(&input.file)?;
-    let parallelism = clamp_parallelism(input.parallelism)?;
-    if input.file.task.iter().any(|t| t.worktree) && !worktree::valid_component(&input.run_id) {
-        return Err(ContractError::BadTeam("Invalid run ID for worktree".into()));
+/// What a team file would do, for `team check`.
+#[derive(Clone, Debug, Serialize)]
+pub struct TeamPlan {
+    pub goal: String,
+    pub auto: Auto,
+    pub parallelism: u8,
+    pub handoff: bool,
+    /// Tasks of one stage can run side by side.
+    pub stages: Vec<Vec<PlanTask>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlanTask {
+    pub id: String,
+    pub kind: Kind,
+    /// The agent with its model, for example `Codex (ChatGPT, GPT-6.2 Sol)`.
+    pub agent: String,
+    pub model: Option<String>,
+    pub installed: bool,
+    pub depends: Vec<String>,
+    pub worktree: bool,
+    pub timeout_sec: u64,
+}
+
+pub fn team_plan(catalog: &Catalog, file: &TeamFile) -> TeamPlan {
+    let stages = file
+        .stages()
+        .into_iter()
+        .map(|stage| {
+            stage
+                .into_iter()
+                .map(|task| {
+                    let model = catalog.choose(task.kind, file.model_for(task));
+                    PlanTask {
+                        id: task.id.clone(),
+                        kind: task.kind,
+                        agent: catalog.title(task.kind, model.as_deref()),
+                        model,
+                        installed: which(task.kind).is_some(),
+                        depends: task.depends.clone(),
+                        worktree: task.worktree,
+                        timeout_sec: timeout_or_default(
+                            task.timeout_sec.or(file.timeout_sec).unwrap_or(0),
+                        ),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    TeamPlan {
+        goal: file.goal.clone(),
+        auto: file.auto.unwrap_or(Auto::Safe),
+        parallelism: file.parallelism.unwrap_or(DEFAULT_PARALLELISM),
+        handoff: file.handoff,
+        stages,
     }
-    let timestamp = now();
-    let mut run = Run {
-        store: Some(&input.store),
-        record: RunRecord {
-            id: input.run_id.clone(),
-            kind: RunKind::Team,
-            status: RunStatus::Running,
-            goal: input.file.goal.clone(),
-            dir: path_string(&dir)?,
-            mode: None,
-            auto: input
-                .file
-                .auto
-                .as_deref()
-                .and_then(Auto::parse)
-                .unwrap_or(Auto::Safe),
-            created_at: timestamp.clone(),
-            updated_at: timestamp,
-            finished_at: None,
-            error: None,
-            parallelism,
-            agree: 0,
-            rounds: 0,
-            timeout_sec: timeout_secs(input.file.timeout_sec.unwrap_or(0)),
-            parent_client: None,
-            cancel_requested: false,
-        },
-    };
-    let mut jobs = make_jobs(&input)?;
-    run.start()?;
-    let result = execute(&input, &run, &dir, &mut jobs);
-    let status = match &result {
-        Ok(()) => RunStatus::Succeeded,
-        Err(ContractError::Cancelled) => RunStatus::Cancelled,
-        Err(ContractError::Timeout) => RunStatus::TimedOut,
-        Err(_) => RunStatus::Failed,
-    };
-    run.finish(status, result.as_ref().err())?;
-    result
 }
 
 struct Job {
     task: TaskRecord,
     slot: AgentSlot,
-    outgoing: Vec<usize>,
-    remaining: usize,
+    /// Tasks that wait for this one.
+    dependents: Vec<usize>,
+    /// Dependencies that have not succeeded yet.
+    waiting_on: usize,
     worktree: bool,
+    timeout: Duration,
 }
 
-fn make_jobs(input: &TeamIn) -> Result<Vec<Job>> {
-    let mut jobs = Vec::with_capacity(input.file.task.len());
-    let mut indices = HashMap::with_capacity(input.file.task.len());
-    for (index, spec) in input.file.task.iter().enumerate() {
-        let kind =
-            Kind::parse(&spec.kind).ok_or_else(|| ContractError::UnknownKind(spec.kind.clone()))?;
-        let mut slot = AgentSlot::new(kind, &spec.id);
-        slot.model.clone_from(&spec.model);
-        slot.extra.clone_from(&spec.pass);
+/// A team that is checked and stored, ready to run.
+pub struct Team {
+    run: Run,
+    jobs: Vec<Job>,
+    dir: PathBuf,
+    handoff: bool,
+}
+
+pub fn team_prepare(store: &Arc<Store>, input: TeamIn) -> Result<Team> {
+    let file = &input.file;
+    let dir = check_work_dir(&match &file.dir {
+        Some(dir) => PathBuf::from(dir),
+        None => input.dir.clone(),
+    })?;
+    let parallelism = clamp_parallelism(
+        input
+            .parallelism
+            .or(file.parallelism)
+            .unwrap_or(DEFAULT_PARALLELISM),
+    )?;
+    let auto = file.auto.unwrap_or(Auto::Safe);
+    let mut record = new_record(
+        RunKind::Team,
+        &file.goal,
+        &dir,
+        auto,
+        file.timeout_sec.unwrap_or(0),
+        input.parent_client,
+    )?;
+    record.parallelism = parallelism;
+
+    let catalog = store.catalog()?;
+    let index_of: HashMap<&str, usize> = file
+        .task
+        .iter()
+        .enumerate()
+        .map(|(index, task)| (task.id.as_str(), index))
+        .collect();
+    let mut jobs = Vec::with_capacity(file.task.len());
+    for spec in &file.task {
+        let mut slot = new_slot(
+            &catalog,
+            spec.kind,
+            &spec.id,
+            file.model_for(spec),
+            &spec.pass,
+        );
         preset_grok(&mut slot)?;
-        indices.insert(&spec.id, index);
+        let timeout = Duration::from_secs(timeout_or_default(
+            spec.timeout_sec.unwrap_or(record.timeout_sec),
+        ));
+        let io = TurnIo {
+            dir: dir.clone(),
+            timeout,
+            cancel: input.cancel.clone(),
+            codex_last: None,
+        };
+        check_turn(&slot, &frame_ask(&slot, &spec.prompt), auto, &io)?;
+        let mut task = new_task(&record.id, &spec.id, &slot, &spec.prompt);
+        task.depends.clone_from(&spec.depends);
         jobs.push(Job {
-            task: TaskRecord {
-                id: spec.id.clone(),
-                run_id: input.run_id.clone(),
-                name: spec.id.clone(),
-                kind,
-                status: TaskStatus::Pending,
-                depends: spec.depends.clone(),
-                prompt: spec.prompt.clone(),
-                model: spec.model.clone(),
-                session_id: None,
-                worktree: None,
-                exit_code: None,
-                started_at: None,
-                finished_at: None,
-                error: None,
-                text: None,
-            },
+            task,
             slot,
-            outgoing: Vec::new(),
-            remaining: spec.depends.len(),
+            dependents: Vec::new(),
+            waiting_on: spec.depends.len(),
             worktree: spec.worktree,
+            timeout,
         });
     }
-    for (index, spec) in input.file.task.iter().enumerate() {
-        for dep in &spec.depends {
-            jobs[indices[dep]].outgoing.push(index);
+    for (index, spec) in file.task.iter().enumerate() {
+        for dependency in &spec.depends {
+            jobs[index_of[dependency.as_str()]].dependents.push(index);
         }
     }
-    Ok(jobs)
+
+    let run = Run::start(store, record, input.cancel)?;
+    for job in &jobs {
+        store.upsert_task(&job.task)?;
+    }
+    Ok(Team {
+        run,
+        jobs,
+        dir,
+        handoff: input.file.handoff,
+    })
 }
 
-fn execute(input: &TeamIn, run: &Run<'_>, dir: &Path, jobs: &mut [Job]) -> Result<()> {
-    for job in jobs.iter() {
-        input.store.upsert_task(&job.task)?;
-    }
-    run.refresh_cancel(&input.cancel)?;
-    let mut watch = CancelWatch::start(
-        input.store.clone(),
-        input.run_id.clone(),
-        input.cancel.clone(),
-    )?;
-    let io = TurnIo {
-        dir: dir.to_owned(),
-        timeout: Duration::from_secs(run.record.timeout_sec),
-        cancel: input.cancel.clone(),
-        codex_last: None,
-    };
-    let exec = thread::scope(|scope| {
-        let result = schedule(scope, &input.store, run, &io, jobs);
-        if result.is_err() {
-            // On a persistence or scheduler error, stop sibling workers before scope joins them.
-            input.cancel.cancel();
-        }
-        result
-    });
-    watch.stop()?;
-    run.refresh_cancel(&input.cancel)?;
-    let failure = exec?;
-    if input.cancel.is_cancelled() {
-        for job in jobs.iter_mut() {
-            if matches!(job.task.status, TaskStatus::Pending | TaskStatus::Ready) {
-                finish_task(
-                    &input.store,
-                    run,
-                    &mut job.task,
-                    TaskStatus::Skipped,
-                    Some(&ContractError::Cancelled),
-                )?;
-            }
-        }
-        return Err(ContractError::Cancelled);
-    }
-    failure.map_or(Ok(()), Err)
+/// Run the tasks of a team file, as many side by side as its parallelism allows.
+pub fn team(store: &Arc<Store>, input: TeamIn) -> Result<()> {
+    team_prepare(store, input)?.execute()
 }
 
-struct Completion {
+struct Finished {
     index: usize,
-    dir: Option<PathBuf>,
-    result: Result<TurnResult>,
+    task: TaskRecord,
+    result: Result<Played>,
 }
 
+impl Team {
+    pub fn id(&self) -> &str {
+        self.run.id()
+    }
+
+    /// Fails with the first error among the tasks. Tasks behind a failed one are skipped.
+    pub fn execute(mut self) -> Result<()> {
+        let (run, jobs) = (&self.run, &mut self.jobs);
+        let result = thread::scope(|scope| {
+            let result = schedule(scope, run, jobs, &self.dir, self.handoff);
+            if result.is_err() {
+                // Workers still running are stopped before the scope waits for them.
+                run.cancel.cancel();
+            }
+            result
+        })
+        .and_then(|failure| {
+            if self.run.cancel.is_cancelled() {
+                for job in &mut self.jobs {
+                    if job.task.status.is_open() {
+                        self.run.skip_task(&mut job.task, "Cancelled")?;
+                    }
+                }
+                return Err(Error::Cancelled);
+            }
+            failure.map_or(Ok(()), Err)
+        });
+        self.run.finish(result.as_ref().err())?;
+        result
+    }
+}
+
+/// Start tasks as their dependencies succeed and collect what the workers report.
+/// Returns the failure the run should be remembered by, if any task failed.
 fn schedule<'scope, 'env>(
     scope: &'scope thread::Scope<'scope, 'env>,
-    store: &Store,
-    run: &Run<'_>,
-    io: &TurnIo,
+    run: &'env Run,
     jobs: &mut [Job],
-) -> Result<Option<ContractError>> {
+    dir: &Path,
+    handoff: bool,
+) -> Result<Option<Error>> {
     let mut ready = VecDeque::new();
     for (index, job) in jobs.iter_mut().enumerate() {
-        if job.remaining == 0 && !io.cancel.is_cancelled() {
-            mark_ready(store, run, &mut job.task)?;
+        if job.waiting_on == 0 {
+            mark_ready(run, &mut job.task)?;
             ready.push_back(index);
         }
     }
-    let (tx, rx) = mpsc::channel::<Completion>();
+    let (done, finished) = mpsc::channel::<Finished>();
     let mut running = 0;
     let mut failure = None;
     loop {
-        while running < run.record.parallelism && !io.cancel.is_cancelled() {
+        while running < run.record.parallelism && !run.cancel.is_cancelled() {
             let Some(index) = ready.pop_front() else {
                 break;
             };
-            let job = &mut jobs[index];
-            job.task.status = TaskStatus::Running;
-            job.task.started_at = Some(now());
-            store.upsert_task(&job.task)?;
-            run.event(
-                Some(&job.task.id),
-                "task_start",
-                &object(&[("status", "running")]),
-            )?;
-            let tx = tx.clone();
-            let slot = job.slot.clone();
-            let prompt = frame_ask(&slot, &job.task.prompt);
-            let task_id = job.worktree.then(|| job.task.id.clone());
-            let run_id = run.record.id.clone();
-            let auto = run.record.auto;
-            let mut io = TurnIo {
-                dir: io.dir.clone(),
-                timeout: io.timeout,
-                cancel: io.cancel.clone(),
-                codex_last: None,
+            let upstream: Vec<(&str, &str)> = if handoff {
+                jobs[index]
+                    .task
+                    .depends
+                    .iter()
+                    .filter_map(|id| jobs.iter().find(|job| job.task.id == *id))
+                    .map(|job| (job.task.id.as_str(), job.task.text.as_deref().unwrap_or("")))
+                    .collect()
+            } else {
+                Vec::new()
             };
-            if let Err(error) = thread::Builder::new().spawn_scoped(scope, move || {
-                let completion = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let dir = match task_id {
-                        Some(id) => match worktree::create(&io, &run_id, &id) {
-                            Ok(dir) => {
-                                io.dir = dir.clone();
-                                Some(dir)
-                            }
-                            Err(error) => {
-                                return Completion {
-                                    index,
-                                    dir: None,
-                                    result: Err(error),
-                                };
-                            }
-                        },
-                        None => None,
-                    };
-                    Completion {
-                        index,
-                        dir,
-                        result: run_turn(&slot, &prompt, auto, &io),
-                    }
-                }))
-                .unwrap_or_else(|_| Completion {
-                    index,
-                    dir: None,
-                    result: Err(ContractError::Io("Task worker stopped".into())),
+            let job = &jobs[index];
+            let prompt = frame_ask(&job.slot, &frame_handoff(&job.task.prompt, &upstream));
+            let worker = Worker {
+                run,
+                index,
+                task: job.task.clone(),
+                slot: job.slot.clone(),
+                prompt,
+                worktree: job.worktree,
+                io: TurnIo {
+                    dir: dir.to_owned(),
+                    timeout: job.timeout,
+                    cancel: run.cancel.clone(),
+                    codex_last: None,
+                },
+            };
+            jobs[index].task.status = TaskStatus::Running;
+            let done = done.clone();
+            let spawned = thread::Builder::new()
+                .name(format!("rainbow-task-{}", jobs[index].task.id))
+                .spawn_scoped(scope, move || {
+                    let _ = done.send(worker.work());
                 });
-                let _ = tx.send(completion);
-            }) {
-                let error = ContractError::Io(format!("Start task worker: {error}"));
-                finish_task(store, run, &mut job.task, TaskStatus::Failed, Some(&error))?;
-                skip_dependents(store, run, jobs, index)?;
-                remember_failure(&mut failure, error);
+            if let Err(e) = spawned {
+                let error = Error::Io(format!("Could not start a task worker: {}", e.kind()));
+                run.end_task(&mut jobs[index].task, Some(&error))?;
+                skip_dependents(run, jobs, index)?;
+                remember(&mut failure, error);
                 continue;
             }
             running += 1;
@@ -257,113 +297,111 @@ fn schedule<'scope, 'env>(
         if running == 0 {
             break;
         }
-        let Completion { index, dir, result } = match rx.recv_timeout(CANCEL_POLL) {
-            Ok(completion) => completion,
+        let Finished {
+            index,
+            task,
+            result,
+        } = match finished.recv_timeout(CANCEL_POLL) {
+            Ok(finished) => finished,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(ContractError::Io("Task workers disconnected".into()));
+                return Err(Error::Io("Task workers stopped unexpectedly".into()));
             }
         };
         running -= 1;
-        let (status, error) = complete(
-            store,
-            run,
-            io,
-            &mut jobs[index].task,
-            dir.as_deref(),
-            result,
-        )?;
-        if let Some(error) = error {
-            remember_failure(&mut failure, error);
+        jobs[index].task = task;
+        if let Err(error) = &result {
+            // A worker that failed before its turn began has not closed its task.
+            if jobs[index].task.status.is_open() {
+                run.end_task(&mut jobs[index].task, Some(error))?;
+            }
         }
-        if io.cancel.is_cancelled() {
-            continue;
-        }
-        if status == TaskStatus::Succeeded {
-            // Only the scheduler changes dependency counts; workers only run their own turn.
-            for offset in 0..jobs[index].outgoing.len() {
-                let next = jobs[index].outgoing[offset];
-                let child = &mut jobs[next];
-                if child.task.status == TaskStatus::Pending {
-                    child.remaining -= 1;
-                    if child.remaining == 0 {
-                        mark_ready(store, run, &mut child.task)?;
-                        ready.push_back(next);
+        match result {
+            Ok(_) => {
+                for at in 0..jobs[index].dependents.len() {
+                    let next = jobs[index].dependents[at];
+                    let dependent = &mut jobs[next];
+                    if dependent.task.status == TaskStatus::Pending {
+                        dependent.waiting_on -= 1;
+                        if dependent.waiting_on == 0 && !run.cancel.is_cancelled() {
+                            mark_ready(run, &mut dependent.task)?;
+                            ready.push_back(next);
+                        }
                     }
                 }
             }
-        } else {
-            skip_dependents(store, run, jobs, index)?;
+            Err(error) => {
+                if !run.cancel.is_cancelled() {
+                    skip_dependents(run, jobs, index)?;
+                }
+                remember(&mut failure, error);
+            }
         }
     }
     Ok(failure)
 }
 
-fn complete(
-    store: &Store,
-    run: &Run<'_>,
-    io: &TurnIo,
-    task: &mut TaskRecord,
-    dir: Option<&Path>,
-    result: Result<TurnResult>,
-) -> Result<(TaskStatus, Option<ContractError>)> {
-    task.worktree = dir.map(path_string).transpose()?;
-    let error = match result {
-        Ok(result) => {
-            run.record_origin(task.kind, dir.unwrap_or(&io.dir), &result)?;
-            let error = turn_error(&result);
-            task.exit_code = result.exit;
-            task.session_id = result.outcome.session;
-            if !result.outcome.text.is_empty() {
-                run.event(
-                    Some(&task.id),
-                    "reply",
-                    &object(&[
-                        ("text", &result.outcome.text),
-                        ("stats", &result.outcome.stats),
-                    ]),
-                )?;
-                task.text = Some(result.outcome.text);
+struct Worker<'a> {
+    run: &'a Run,
+    index: usize,
+    task: TaskRecord,
+    slot: AgentSlot,
+    prompt: String,
+    worktree: bool,
+    io: TurnIo,
+}
+
+impl Worker<'_> {
+    fn work(mut self) -> Finished {
+        let index = self.index;
+        let before = self.task.clone();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let result = self.turn();
+            Finished {
+                index,
+                task: self.task,
+                result,
             }
-            error
+        }))
+        .unwrap_or_else(|_| Finished {
+            index,
+            task: before,
+            result: Err(Error::Io("A task worker stopped unexpectedly".into())),
+        })
+    }
+
+    fn turn(&mut self) -> Result<Played> {
+        if self.worktree {
+            let dir = worktree::create(&self.io, self.run.id(), &self.task.id)?;
+            self.task.worktree = Some(path_string(&dir)?);
+            self.io.dir = dir;
         }
-        Err(error) => Some(error),
-    };
-    let error = if io.cancel.is_cancelled() {
-        Some(ContractError::Cancelled)
-    } else {
-        error
-    };
-    let status = match &error {
-        None => TaskStatus::Succeeded,
-        Some(ContractError::Cancelled) => TaskStatus::Cancelled,
-        Some(ContractError::Timeout) => TaskStatus::TimedOut,
-        Some(_) => TaskStatus::Failed,
-    };
-    finish_task(store, run, task, status, error.as_ref())?;
-    Ok((status, error))
+        play(
+            self.run,
+            &mut self.task,
+            &self.slot,
+            &self.prompt,
+            &self.io,
+            &json!({}),
+        )
+    }
 }
 
-fn mark_ready(store: &Store, run: &Run<'_>, task: &mut TaskRecord) -> Result<()> {
+fn mark_ready(run: &Run, task: &mut TaskRecord) -> Result<()> {
     task.status = TaskStatus::Ready;
-    store.upsert_task(task)?;
-    run.event(
-        Some(&task.id),
-        "task_ready",
-        &object(&[("status", "ready")]),
-    )
+    run.store.upsert_task(task)?;
+    run.event(Some(&task.id), "task_ready", json!({"status": "ready"}))
 }
 
-fn skip_dependents(store: &Store, run: &Run<'_>, jobs: &mut [Job], index: usize) -> Result<()> {
-    let mut blocked = VecDeque::from([index]);
+/// Skip every task that can no longer run because `failed` did not succeed.
+fn skip_dependents(run: &Run, jobs: &mut [Job], failed: usize) -> Result<()> {
+    let mut blocked = VecDeque::from([failed]);
     while let Some(parent) = blocked.pop_front() {
-        for offset in 0..jobs[parent].outgoing.len() {
-            let index = jobs[parent].outgoing[offset];
-            let reason = format!("Dependency {} did not succeed", jobs[parent].task.id);
-            let task = &mut jobs[index].task;
-            if task.status == TaskStatus::Pending {
-                task.error = Some(reason);
-                finish_task(store, run, task, TaskStatus::Skipped, None)?;
+        let reason = format!("Dependency {} did not succeed", jobs[parent].task.id);
+        for at in 0..jobs[parent].dependents.len() {
+            let index = jobs[parent].dependents[at];
+            if jobs[index].task.status == TaskStatus::Pending {
+                run.skip_task(&mut jobs[index].task, &reason)?;
                 blocked.push_back(index);
             }
         }
@@ -371,43 +409,9 @@ fn skip_dependents(store: &Store, run: &Run<'_>, jobs: &mut [Job], index: usize)
     Ok(())
 }
 
-fn finish_task(
-    store: &Store,
-    run: &Run<'_>,
-    task: &mut TaskRecord,
-    status: TaskStatus,
-    error: Option<&ContractError>,
-) -> Result<()> {
-    task.status = status;
-    task.finished_at = Some(now());
-    if let Some(error) = error {
-        task.error = Some(error.to_string());
-    }
-    store.upsert_task(task)?;
-    if let Some(error) = error
-        && status != TaskStatus::Skipped
-    {
-        run.event(
-            Some(&task.id),
-            "error",
-            &object(&[("code", error.code()), ("message", &error.to_string())]),
-        )?;
-    }
-    run.event(
-        Some(&task.id),
-        "task_end",
-        &object(&[
-            ("status", status.as_str()),
-            ("error", task.error.as_deref().unwrap_or("")),
-        ]),
-    )
-}
-
-fn remember_failure(first: &mut Option<ContractError>, error: ContractError) {
-    // A hard failure wins over timeout when independent branches fail differently.
-    if first.is_none()
-        || (*first == Some(ContractError::Timeout) && error != ContractError::Timeout)
-    {
+/// Keep the first failure, except that a real failure tells more than a timeout.
+fn remember(first: &mut Option<Error>, error: Error) {
+    if first.is_none() || (*first == Some(Error::Timeout) && error != Error::Timeout) {
         *first = Some(error);
     }
 }

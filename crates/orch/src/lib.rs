@@ -1,52 +1,23 @@
-//! Synchronous relay and bounded DAG scheduling. Agent I/O lives in rainbow-agents.
+//! Runs agents for the frontends: single questions, relays, teams, rooms and councils.
+//! Every piece of work is a run in the store, with tasks and events that anyone can follow.
 
+mod ask;
+mod council;
 mod relay;
-mod state;
+mod room;
+mod run;
 mod team;
+mod turn;
 mod worktree;
 
-pub use relay::{RelayIn, RelayOut, relay};
-pub use team::{TeamIn, team_start};
-
-use rainbow_agents::TurnResult;
-use rainbow_types::{AgentSlot, ContractError, DEFAULT_TIMEOUT_SEC, Kind, new_id};
-
-fn preset_grok(slot: &mut AgentSlot) -> Result<(), ContractError> {
-    if slot.kind == Kind::Grok && slot.session.is_none() {
-        slot.session = Some(new_id()?);
-        slot.preset = true;
-    }
-    Ok(())
-}
-
-fn timeout_secs(seconds: u64) -> u64 {
-    if seconds == 0 {
-        DEFAULT_TIMEOUT_SEC
-    } else {
-        seconds
-    }
-}
-
-fn turn_error(result: &TurnResult) -> Option<ContractError> {
-    if result.cancelled {
-        Some(ContractError::Cancelled)
-    } else if result.timed_out {
-        Some(ContractError::Timeout)
-    } else if result.exit.is_some_and(|exit| exit != 0)
-        || (result.exit.is_none() && result.outcome.is_error)
-    {
-        Some(ContractError::AgentFailed {
-            exit: result.exit,
-            message: result.outcome.error.clone().unwrap_or_default(),
-        })
-    } else if result.outcome.is_error {
-        let message = result.outcome.error.clone().unwrap_or_default();
-        if message == ContractError::EmptyReply.to_string() {
-            Some(ContractError::EmptyReply)
-        } else {
-            Some(ContractError::Parse(message))
-        }
-    } else {
-        None
-    }
-}
+pub use ask::{Ask, AskIn, AskOut, Resume, ask, ask_prepare};
+pub use council::{
+    Council, CouncilIn, CouncilOut, CouncilPlan, SeatPlan, Tally, Work, council, council_plan,
+    council_prepare,
+};
+pub use relay::{Relay, RelayIn, RelayOut, RelayReply, relay, relay_prepare, relay_preview};
+pub use room::{
+    CouncilRules, RoomNew, Say, SayFailure, SayIn, SayOut, Seat, room_create, room_dismiss,
+    room_invite, room_member, room_set_brief, room_set_role, room_set_topic, say, say_prepare,
+};
+pub use team::{PlanTask, Team, TeamIn, TeamPlan, team, team_plan, team_prepare};

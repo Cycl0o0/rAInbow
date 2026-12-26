@@ -11,6 +11,8 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-rainbow-types = { path = "../types" }
-rainbow-store = { path = "../store" }
-rainbow-agents = { path = "../agents" }
+rainbow-types.workspace = true
+rainbow-store.workspace = true
+rainbow-agents.workspace = true
+serde.workspace = true
+serde_json.workspace = true

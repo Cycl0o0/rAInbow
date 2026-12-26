@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "rainbow"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rainbow-agents",
  "rainbow-orch",
@@ -139,31 +139,34 @@ dependencies = [
 
 [[package]]
 name = "rainbow-agents"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rainbow-types",
 ]
 
 [[package]]
 name = "rainbow-orch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rainbow-agents",
  "rainbow-store",
  "rainbow-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "rainbow-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rainbow-types",
  "rusqlite",
+ "serde_json",
 ]
 
 [[package]]
 name = "rainbow-types"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -172,10 +175,10 @@ dependencies = [
 
 [[package]]
 name = "rainbow-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
- "rainbow-store",
  "rainbow-types",
+ "serde_json",
 ]
 
 [[package]]
