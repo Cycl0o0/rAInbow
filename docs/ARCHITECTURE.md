@@ -83,3 +83,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
+
+## Releases
+
+The `Release` workflow publishes a version. It starts when a tag `vX.Y.Z` is pushed, or by hand from the Actions page with the tag to release, which it then creates on the commit it runs from. The tag has to match the version in `Cargo.toml`. The workflow takes the notes from that version's section of `CHANGELOG.md`, builds the binaries for Linux and macOS on x86-64 and ARM64, and attaches them to the release with `SHA256SUMS.txt`.

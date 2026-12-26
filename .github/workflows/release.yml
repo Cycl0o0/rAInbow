@@ -1,13 +1,15 @@
 name: Release
 
-# Builds the binaries for a version tag and attaches them to its release.
+# Publishes a version: creates the release, builds the binaries and attaches them with their
+# checksums. It starts when a tag vX.Y.Z is pushed, or by hand with the tag to release. A tag
+# that does not exist yet is created on the commit the run starts from.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to build, for example v0.3.0
+        description: Tag to release, for example v0.3.0
         required: true
 
 permissions:
@@ -24,16 +26,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ env.TAG }}
       - name: Create the release unless it exists
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            exit 0
+          # An existing tag is released as it is.
+          if git fetch --quiet --depth 1 origin "refs/tags/$TAG" 2> /dev/null; then
+            git checkout --quiet FETCH_HEAD
+          fi
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::The tag is $TAG, but Cargo.toml is at version $version."
+            exit 1
           fi
           # The notes are this version's section of the changelog.
-          awk -v version="${TAG#v}" '$1 == "##" { wanted = ($2 == version); next } wanted' CHANGELOG.md > notes.md
-          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
+          awk -v version="$version" '$1 == "##" { wanted = ($2 == version); next } wanted' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for $version."
+            exit 1
+          fi
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --target "$(git rev-parse HEAD)" --title "$TAG" --notes-file notes.md
+          elif [ -z "$(gh release view "$TAG" --json body --jq .body)" ]; then
+            gh release edit "$TAG" --notes-file notes.md
+          fi
 
   build:
     name: Build ${{ matrix.name }}
